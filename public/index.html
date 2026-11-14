@@ -4,6 +4,9 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="color-scheme" content="light dark" />
+  <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)" />
+  <meta name="theme-color" content="#111111" media="(prefers-color-scheme: dark)" />
   <title>sendnote — private, encrypted notes</title>
   <meta name="description"
     content="Write a note, it's encrypted in your browser (AES-256-GCM), and you get a link back. The server only ever sees ciphertext." />
@@ -28,7 +31,12 @@
 <body>
   <main class="wrap">
     <header class="brand">
-      <h1><a href="/">sendnote</a></h1>
+      <div class="brand-id">
+        <svg class="brand-logo" viewBox="0 0 480 480" aria-hidden="true">
+          <path d="M0 80A80 80 0 0 1 160 80V240A80 80 0 0 0 320 240A80 80 0 0 1 480 240V400A80 80 0 0 1 400 480H80A80 80 0 0 1 0 400Z"></path>
+        </svg>
+        <h1><a href="/">sendnote</a></h1>
+      </div>
       <p class="tag">Private notes, encrypted in your browser.</p>
     </header>
 
