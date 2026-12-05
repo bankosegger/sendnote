@@ -5,11 +5,11 @@ const crypto = require('crypto');
 const path = require('path');
 const helmet = require('helmet');
 const rateLimit = require('express-rate-limit');
-const { put, get, del } = require('@vercel/blob');
 const store = require('./store');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
+const IMAGE_CLEANUP_INTERVAL_MS = 5 * 60 * 1000;
 
 const MAX_CIPHERTEXT_B64_LEN = 200_000; // ~150KB plaintext ceiling per note
 const MAX_IMAGE_BYTES = 8 * 1024 * 1024; // ciphertext is ~plaintext size, so this is the effective image size cap
@@ -18,18 +18,15 @@ const SALT_B64_LEN = 24; // base64 length of the client's 16-byte PBKDF2 salt (p
 const TTL_OPTIONS = new Set(['burn', '1h', '1d', '7d']);
 const NOTE_ID_RE = /^[A-Za-z0-9_-]{22}$/; // shape of crypto.randomBytes(16).toString('base64url')
 const ALLOWED_NOTE_BODY_KEYS = new Set(['ciphertext', 'iv', 'ttl', 'password', 'image']);
-// The store is private, so the pathname itself (not a fetchable URL) is the
-// only thing that moves between client and server; every image download is
-// relayed through this server, which alone holds the blob read/write token.
 // The burn/ttl prefix is fixed by us at upload time (see POST /api/images)
 // so GET /api/images can decide whether to delete-after-serving without
-// trusting anything the client says on the download request itself.
-const IMAGE_PATHNAME_RE = /^img\/(burn|ttl)\/[A-Za-z0-9_-]{1,260}$/;
+// trusting anything the client says on the download request itself. The
+// exact shape also keeps client-supplied pathnames inside IMAGE_DIR (store.js).
+const IMAGE_PATHNAME_RE = /^(burn|ttl)\/[a-f0-9]{32}$/;
 
 // Set TRUST_PROXY=1 when running behind a reverse proxy (nginx, Caddy, etc.)
 // so req.ip / rate limiting see the real client IP from X-Forwarded-For.
-// Vercel's own edge network already sets this correctly for you.
-if (process.env.TRUST_PROXY === '1' || process.env.VERCEL) {
+if (process.env.TRUST_PROXY === '1') {
   app.set('trust proxy', 1);
 }
 
@@ -54,9 +51,6 @@ app.use(
 app.use(express.json({ limit: '1mb' }));
 app.use(express.static(path.join(__dirname, 'public')));
 
-// Note: these limits are per function instance. On a serverless platform
-// like Vercel that spins up multiple/short-lived instances, they act as a
-// soft deterrent rather than a hard global cap — see README.
 const createLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
   max: Number(process.env.CREATE_RATE_LIMIT || 30),
@@ -100,28 +94,24 @@ app.post(
       }
 
       const burn = req.query.burn === '1';
-      const pathname = `img/${burn ? 'burn' : 'ttl'}/${crypto.randomBytes(16).toString('hex')}`;
-      const blob = await put(pathname, req.body, {
-        access: 'private',
-        addRandomSuffix: true,
-        contentType: 'application/octet-stream',
-      });
+      const pathname = `${burn ? 'burn' : 'ttl'}/${crypto.randomBytes(16).toString('hex')}`;
 
-      await store.scheduleImageCleanup(blob.pathname, 3600);
+      // Scheduled before the write so a crash in between can't leave an
+      // untracked file behind.
+      await store.scheduleImageCleanup(pathname, 3600);
+      await store.saveImage(pathname, req.body);
 
-      res.json({ pathname: blob.pathname });
+      res.json({ pathname });
     } catch (err) {
       next(err);
     }
   }
 );
 
-// The store is private, so the client can't fetch a blob URL directly — this
-// relays the ciphertext bytes through the server, which holds the token.
 // For a burn-mode image (pathname prefix fixed at upload time, see above),
-// this is also the one and only read: we delete it from the store right
-// after buffering it, before responding, so a second request 404s the same
-// way a second read of the note text already does.
+// this is the one and only read: we delete it right after reading it,
+// before responding, so a second request 404s the same way a second read of
+// the note text already does.
 app.get('/api/images', readLimiter, async (req, res, next) => {
   try {
     const pathname = req.query.p;
@@ -129,18 +119,17 @@ app.get('/api/images', readLimiter, async (req, res, next) => {
       return res.status(404).json({ error: 'not found' });
     }
 
-    const blob = await get(pathname, { access: 'private' });
-    if (!blob || blob.statusCode !== 200) {
+    const bytes = await store.readImage(pathname);
+    if (!bytes) {
       return res.status(404).json({ error: 'not found' });
     }
-    const bytes = Buffer.from(await new Response(blob.stream).arrayBuffer());
 
-    if (pathname.startsWith('img/burn/')) {
+    if (pathname.startsWith('burn/')) {
       try {
-        await del(pathname);
+        await store.deleteImage(pathname);
         await store.clearImageCleanup([pathname]);
       } catch (err) {
-        console.error('blob cleanup failed', err);
+        console.error('image cleanup failed', err);
       }
     }
 
@@ -194,9 +183,9 @@ app.post('/api/notes', createLimiter, async (req, res, next) => {
       passwordMeta = { salt, iterations };
     }
 
-    // Just a pointer into blob storage the client already uploaded to via
+    // Just a pointer to the image the client already uploaded via
     // POST /api/images — the server never sees image plaintext here, only
-    // where to find the ciphertext it already relayed.
+    // where to find the ciphertext it already stored.
     let imageMeta;
     if (image !== undefined) {
       const { pathname, iv: imageIv } = image || {};
@@ -250,33 +239,6 @@ app.get('/n/:id', (req, res) => {
   res.sendFile(path.join(__dirname, 'public', 'index.html'));
 });
 
-// Reclaims images from blob storage whose notes expired (or were burned but
-// never read) without ever being explicitly deleted — see the comment on
-// IMAGE_CLEANUP_KEY in store.js. Wired to run daily via vercel.json crons.
-app.get('/api/cron/cleanup-images', async (req, res, next) => {
-  try {
-    if (process.env.CRON_SECRET && req.headers.authorization !== `Bearer ${process.env.CRON_SECRET}`) {
-      return res.status(401).json({ error: 'unauthorized' });
-    }
-
-    const pathnames = await store.dueImageCleanups();
-    const deleted = [];
-    for (const pathname of pathnames) {
-      try {
-        await del(pathname);
-        deleted.push(pathname);
-      } catch (err) {
-        console.error('cron blob delete failed', pathname, err);
-      }
-    }
-    await store.clearImageCleanup(deleted);
-
-    res.json({ deleted: deleted.length });
-  } catch (err) {
-    next(err);
-  }
-});
-
 app.get('/healthz', (req, res) => {
   res.status(200).send('ok');
 });
@@ -292,18 +254,41 @@ app.use((err, req, res, next) => {
   res.status(500).json({ error: 'internal error' });
 });
 
-// Vercel's @vercel/node builder imports this file and calls the exported
-// app directly as a request handler — it must not also try to bind a port.
-if (require.main === module) {
-  const server = app.listen(PORT, () => {
-    console.log(`sendnote listening on http://localhost:${PORT}`);
-  });
-
-  for (const signal of ['SIGTERM', 'SIGINT']) {
-    process.on(signal, () => {
-      server.close(() => process.exit(0));
-    });
+// Reclaims images whose notes expired (or were burned but never read)
+// without ever being explicitly deleted — see the comment on
+// IMAGE_CLEANUP_KEY in store.js.
+async function cleanupDueImages() {
+  const pathnames = await store.dueImageCleanups();
+  const deleted = [];
+  for (const pathname of pathnames) {
+    try {
+      await store.deleteImage(pathname);
+      deleted.push(pathname);
+    } catch (err) {
+      console.error('image cleanup failed', pathname, err);
+    }
   }
+  await store.clearImageCleanup(deleted);
 }
 
-module.exports = app;
+store
+  .connect()
+  .then(() => {
+    const server = app.listen(PORT, () => {
+      console.log(`sendnote listening on http://localhost:${PORT}`);
+    });
+
+    const runCleanup = () => cleanupDueImages().catch((err) => console.error('image cleanup failed', err));
+    runCleanup();
+    setInterval(runCleanup, IMAGE_CLEANUP_INTERVAL_MS);
+
+    for (const signal of ['SIGTERM', 'SIGINT']) {
+      process.on(signal, () => {
+        server.close(() => process.exit(0));
+      });
+    }
+  })
+  .catch((err) => {
+    console.error('startup failed', err);
+    process.exit(1);
+  });

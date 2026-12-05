@@ -6,63 +6,68 @@ sees ciphertext — the decryption key lives in the URL fragment, which never
 gets sent over the network. Notes are stored in Redis with a TTL matching
 whatever expiry you picked, so nothing lingers past its own expiration and
 nothing is ever written in plaintext anywhere. You can also attach an image,
-encrypted client-side the same way and stored in Vercel Blob rather than
-Redis (a Redis value has size limits that make it a poor fit for images).
+encrypted client-side the same way and stored as a file on the server rather
+than in Redis (which keeps everything in memory, a poor fit for images).
 
 ## Running it locally
 
-You need a Redis database — Upstash's free tier works well and is REST-based,
-so there's nothing to install locally. Create one, copy `.env.example` to
-`.env`, and fill in the URL/token it gives you. Image attachments also need a
-Vercel Blob store (`BLOB_READ_WRITE_TOKEN`) — the app runs fine without one,
-you just won't be able to attach images. Then:
+You need Redis. The quickest way is Docker:
 
 ```
+docker run -d --name sendnote-redis -p 6379:6379 redis:8-alpine
 npm install
 npm start
 ```
 
-Open `http://localhost:3000`.
+Open `http://localhost:3000`. Encrypted images land in `./data/images`.
 
-Other optional env vars: `PORT` (default 3000), `CREATE_RATE_LIMIT` /
-`READ_RATE_LIMIT` / `IMAGE_RATE_LIMIT` (per-IP limits, default 30 creates and
-20 image uploads per 15min, 60 reads/min), `CRON_SECRET` (authenticates the
-image-cleanup cron endpoint, see below), and `TRUST_PROXY=1` if you're
-putting it behind a reverse proxy.
+Optional env vars: `REDIS_URL` (default `redis://localhost:6379`),
+`IMAGE_DIR` (default `./data/images`), `PORT` (default 3000),
+`CREATE_RATE_LIMIT` / `READ_RATE_LIMIT` / `IMAGE_RATE_LIMIT` (per-IP limits,
+default 30 creates and 20 image uploads per 15min, 60 reads/min), and
+`TRUST_PROXY=1` if you're putting it behind a reverse proxy.
 
-## Deploying to Vercel
+## Deploying to a VPS
 
-1. In your Vercel project, go to Storage → add a Redis database (Marketplace
-   → Upstash for Redis, or Vercel KV if that's still offered on your
-   account), and add a Blob store for image attachments. Vercel wires the
-   credentials into your project's env vars automatically — no manual
-   copying needed in production.
-2. Push. `vercel.json` in this repo tells Vercel to run the whole app as one
-   function (`server.js`), with `public/` bundled alongside it. It also
-   registers a daily cron (`/api/cron/cleanup-images`) that deletes any
-   blob whose note has expired — set `CRON_SECRET` in the project's env vars
-   so nothing but Vercel Cron can trigger it.
-3. For local dev against the same database, run `vercel env pull .env` (or
-   just copy the values from the dashboard into `.env` yourself).
+`compose.yaml` runs the app and Redis (persisted to disk, append-only) on one
+server (e.g. a Hetzner VPS) and publishes the app on `127.0.0.1:3000` only,
+for nginx on the host to proxy to and terminate TLS. Without TLS in front,
+the ciphertext travels over an unencrypted connection, which defeats a chunk
+of the point.
 
-Note on rate limiting there: the limiter's counters live in each function
-instance's memory, and Vercel can spin up multiple instances or recycle them
-between requests — so on Vercel the limits act as a soft deterrent rather
-than a hard global cap. Fine for keeping casual abuse down; not a guarantee.
+1. With Docker and its Compose plugin installed, clone this repo on the
+   server and run `docker compose up -d --build`. To use a port other than
+   3000, put `PORT=...` in a `.env` next to `compose.yaml` (any of the
+   optional env vars above go there too).
+2. Point your domain at the server and add an nginx site for it:
 
-## Deploying elsewhere
+   ```nginx
+   server {
+       listen 80;
+       server_name your.domain;
 
-Works the same way anywhere that runs Node: point `KV_REST_API_URL` /
-`KV_REST_API_TOKEN` (or `UPSTASH_REDIS_REST_URL` / `UPSTASH_REDIS_REST_TOKEN`)
-at your Redis instance and run `npm start`. Put it behind something that
-terminates HTTPS (Caddy is the easiest — a couple lines and it handles certs
-for you); without TLS in front, the ciphertext travels over an unencrypted
-connection, which defeats a chunk of the point. Run it under `systemd`,
-`pm2`, or a container with `restart: always` — there's a `/healthz` endpoint
-for that — and set `TRUST_PROXY=1` if it's behind a reverse proxy, so rate
-limiting sees real client IPs. On a single long-running process like this,
-the rate limiter's counters are actually global and reliable (unlike the
-Vercel case above).
+       # Encrypted images are up to 8MB; nginx rejects bodies over 1MB by default.
+       client_max_body_size 9m;
+
+       location / {
+           proxy_pass http://127.0.0.1:3000;
+           proxy_set_header Host $host;
+           proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+           proxy_set_header X-Forwarded-Proto $scheme;
+       }
+   }
+   ```
+
+3. Reload nginx and add a certificate, e.g. `sudo certbot --nginx -d your.domain`.
+
+To deploy an update: `git pull && docker compose up -d --build`.
+
+Notes live in the `redis` volume and encrypted images in the `images`
+volume. The app itself sweeps images whose notes have expired every 5
+minutes, so there's no cron to set up. Since it's one long-running process,
+the rate limiter's counters are global and reliable; compose sets
+`TRUST_PROXY=1` so they key on the client IP nginx puts in
+`X-Forwarded-For`.
 
 ## What's already handled, what isn't
 
