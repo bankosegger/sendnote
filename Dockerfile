@@ -8,6 +8,8 @@ RUN npm install --omit=dev && npm cache clean --force
 
 COPY server.js store.js ./
 COPY public ./public
+COPY bin ./bin
+COPY install ./install
 
 # A fresh named volume copies this ownership, so the non-root user can write.
 RUN mkdir -p /data/images && chown node:node /data/images
