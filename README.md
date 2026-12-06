@@ -32,8 +32,8 @@ npm start   # http://localhost:3000
 the browser, so links are interchangeable. Install from any deployment:
 
 ```
-curl -fsSL https://sendnote.vercel.app/install.sh | sh     # macOS/Linux -> ~/.local/bin
-irm https://sendnote.vercel.app/install.ps1 | iex          # Windows -> %LOCALAPPDATA%\sendnote, added to PATH
+curl -fsSL https://send.phib.fyi/install.sh | sh     # macOS/Linux -> ~/.local/bin
+irm https://send.phib.fyi/install.ps1 | iex          # Windows -> %LOCALAPPDATA%\sendnote, added to PATH
 ```
 
 The server generates `/cli.js` (a standalone build with `crypto.js` inlined)
@@ -47,11 +47,11 @@ a checkout, `npm link` works too.
 sendnote "the wifi password is hunter2"        # prints the link
 cat secrets.env | sendnote send --ttl 1h       # stdin; burn/1h/1d/7d
 sendnote send -p -i photo.jpg "see attached"   # password + image
-sendnote read "https://sendnote.vercel.app/n/AbC...#key" # prints note, saves image
+sendnote read "https://send.phib.fyi/n/AbC...#key" # prints note, saves image
 ```
 
 Server: `--server <url>` or `SENDNOTE_URL` (default: the host it was installed
-from, or `https://sendnote.vercel.app` from a checkout; use
+from, or `https://send.phib.fyi` from a checkout; use
 `SENDNOTE_URL=http://localhost:3000` for local dev);
 `read` uses the link's host. Password: no-echo prompt or `SENDNOTE_PASSWORD`.
 Only the link/note goes to stdout. See `sendnote --help`.

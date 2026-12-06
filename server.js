@@ -287,7 +287,7 @@ app.get(['/cli.js', '/install.sh', '/install.ps1'], readLimiter, (req, res) => {
   const host = req.get('host');
   // Host is client-controlled; only a well-formed one is baked into the
   // scripts, and no-store keeps a forged one from being cached for others.
-  const origin = host && HOST_RE.test(host) ? `${req.protocol}://${host}` : 'https://sendnote.vercel.app';
+  const origin = host && HOST_RE.test(host) ? `${req.protocol}://${host}` : 'https://send.phib.fyi';
   const { type, body } = getDistFiles()[req.path];
   res
     .set('Content-Type', `${type}; charset=utf-8`)
