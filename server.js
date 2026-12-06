@@ -7,6 +7,7 @@ const path = require('path');
 const helmet = require('helmet');
 const rateLimit = require('express-rate-limit');
 const store = require('./store');
+const { renderAdminPage } = require('./admin');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -52,12 +53,23 @@ app.use(
 app.use(express.json({ limit: '1mb' }));
 app.use(express.static(path.join(__dirname, 'public')));
 
+// Counters only feed the admin page, so a failing one must not fail the
+// request it counts.
+const tally = (...fields) => store.recordStats(...fields).catch((err) => console.error('stats failed', err));
+
+// express-rate-limit's default response, plus a tally.
+function onRateLimited(req, res, next, options) {
+  tally('rateLimited');
+  res.status(options.statusCode).send(options.message);
+}
+
 const createLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
   max: Number(process.env.CREATE_RATE_LIMIT || 30),
   standardHeaders: true,
   legacyHeaders: false,
   message: { error: 'Too many notes created from this address. Try again later.' },
+  handler: onRateLimited,
 });
 
 const readLimiter = rateLimit({
@@ -66,6 +78,7 @@ const readLimiter = rateLimit({
   standardHeaders: true,
   legacyHeaders: false,
   message: { error: 'Too many requests. Slow down.' },
+  handler: onRateLimited,
 });
 
 const imageLimiter = rateLimit({
@@ -74,6 +87,7 @@ const imageLimiter = rateLimit({
   standardHeaders: true,
   legacyHeaders: false,
   message: { error: 'Too many images uploaded from this address. Try again later.' },
+  handler: onRateLimited,
 });
 
 // The client encrypts the image bytes first (reusing the note's own AES key
@@ -110,6 +124,7 @@ app.post(
       // Written only once tracked, so after a crash or failed write the
       // cleanup sweep still reclaims both the file and its reserved bytes.
       await store.saveImage(pathname, req.body);
+      tally('uploads');
 
       res.json({ pathname });
     } catch (err) {
@@ -215,6 +230,7 @@ app.post('/api/notes', createLimiter, async (req, res, next) => {
     const id = crypto.randomBytes(16).toString('base64url');
 
     await store.createNote(id, { ciphertext, iv, password: passwordMeta, image: imageMeta }, mode);
+    tally('created', `created:${mode}`, passwordMeta && 'created:password', imageMeta && 'created:image');
 
     res.json({ id });
   } catch (err) {
@@ -229,6 +245,7 @@ app.get('/api/notes/:id', readLimiter, async (req, res, next) => {
     }
     const note = await store.consumeNote(req.params.id);
     if (!note) return res.status(404).json({ error: 'not found' });
+    tally('opened', note.burnAfterRead && 'burned');
 
     // The image itself isn't deleted here even for a burn note — the client
     // hasn't downloaded it yet at this point, only the note text. Deletion
@@ -298,6 +315,55 @@ app.get(['/cli.js', '/install.sh', '/install.ps1'], readLimiter, (req, res) => {
 app.get('/healthz', (req, res) => {
   res.status(200).send('ok');
 });
+
+// Stats page, enabled by setting ADMIN_PASSWORD. Basic auth is only safe
+// because nginx serves the site over TLS.
+const ADMIN_DAY_RANGES = [7, 30, 90];
+const sha256 = (value) => crypto.createHash('sha256').update(value).digest();
+
+const adminLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 20,
+  skipSuccessfulRequests: true, // only failed logins count
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: 'Too many attempts. Try again later.',
+});
+
+function requireAdmin(req, res, next) {
+  const match = /^Basic\s+([A-Za-z0-9+/]+=*)$/i.exec(req.get('authorization') || '');
+  const credentials = match ? Buffer.from(match[1], 'base64').toString('utf8') : '';
+  const colon = credentials.indexOf(':');
+  // Hashing both sides gives timingSafeEqual the equal lengths it requires.
+  if (colon !== -1 && crypto.timingSafeEqual(sha256(credentials.slice(colon + 1)), sha256(process.env.ADMIN_PASSWORD))) {
+    return next();
+  }
+  res.set('WWW-Authenticate', 'Basic realm="sendnote admin", charset="UTF-8"').status(401).send('Authentication required');
+}
+
+app.get(
+  '/admin/',
+  (req, res, next) => {
+    if (!process.env.ADMIN_PASSWORD) return next('route');
+    // Browsers then scope the saved credentials to /admin/, not the whole site.
+    if (!req.path.endsWith('/')) return res.redirect(301, `/admin/${req.originalUrl.slice(req.path.length)}`);
+    next();
+  },
+  adminLimiter,
+  requireAdmin,
+  async (req, res, next) => {
+    try {
+      const days = ADMIN_DAY_RANGES.includes(Number(req.query.days)) ? Number(req.query.days) : 30;
+      const [current, daily] = await Promise.all([store.currentStats(), store.dailyStats(days)]);
+      res
+        .set('Cache-Control', 'no-store')
+        .type('html')
+        .send(renderAdminPage({ current, daily, days, ranges: ADMIN_DAY_RANGES }));
+    } catch (err) {
+      next(err);
+    }
+  }
+);
 
 // Last-resort error handler: never leak stack traces (malformed JSON bodies
 // land here as SyntaxError from the express.json parser; Redis failures land

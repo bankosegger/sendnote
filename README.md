@@ -25,6 +25,7 @@ npm start   # http://localhost:3000
 | `READ_RATE_LIMIT` | 60 / min | Per-IP reads |
 | `MAX_RESERVED_IMAGE_BYTES` | 256 MiB | Global image storage cap; keep below your free disk space |
 | `TRUST_PROXY` | — | Set `1` behind a reverse proxy so rate limits see real IPs |
+| `ADMIN_PASSWORD` | — | Enables the `/admin/` stats page (Basic auth, any username) |
 
 ## CLI
 

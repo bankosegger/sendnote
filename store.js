@@ -128,10 +128,65 @@ async function consumeNote(id) {
   return null;
 }
 
+// Aggregate counters for the admin page: one hash of totals per UTC day,
+// never anything that ties a count to a note or a visitor. Kept 90 days, the
+// admin page's longest range.
+const STATS_PREFIX = 'stats:';
+const STATS_RETENTION_SECONDS = 90 * 86_400;
+const utcDay = (ms) => new Date(ms).toISOString().slice(0, 10);
+
+async function recordStats(...fields) {
+  const key = STATS_PREFIX + utcDay(Date.now());
+  const tx = redis.multi();
+  for (const field of fields.filter(Boolean)) tx.hIncrBy(key, field, 1);
+  await tx.expire(key, STATS_RETENTION_SECONDS).exec();
+}
+
+// Oldest day first, today last.
+async function dailyStats(days) {
+  const now = Date.now();
+  const dates = Array.from({ length: days }, (_, i) => utcDay(now - (days - 1 - i) * 86_400_000));
+  const hashes = await Promise.all(dates.map((date) => redis.hGetAll(STATS_PREFIX + date)));
+  return dates.map((date, i) => ({
+    date,
+    counts: Object.fromEntries(Object.entries(hashes[i]).map(([field, value]) => [field, Number(value)])),
+  }));
+}
+
+async function countKeys(pattern) {
+  let count = 0;
+  for await (const keys of redis.scanIterator({ MATCH: pattern, COUNT: 1000 })) count += keys.length;
+  return count;
+}
+
+async function currentStats() {
+  const [burnNotes, timedNotes, imageDirs, reservedImageBytes, memoryInfo, disk] = await Promise.all([
+    countKeys(burnKey('*')),
+    countKeys(ttlKey('*')),
+    Promise.all(['burn', 'ttl'].map((dir) => fs.readdir(path.join(IMAGE_DIR, dir)))),
+    redis.get(IMAGE_RESERVED_BYTES_KEY),
+    redis.info('memory'),
+    fs.statfs(IMAGE_DIR),
+  ]);
+  const usedMemory = /^used_memory:(\d+)/m.exec(memoryInfo);
+  return {
+    burnNotes,
+    timedNotes,
+    imageFiles: imageDirs[0].length + imageDirs[1].length,
+    reservedImageBytes: Number(reservedImageBytes),
+    maxImageBytes: MAX_RESERVED_IMAGE_BYTES,
+    diskFreeBytes: disk.bavail * disk.bsize,
+    redisMemoryBytes: usedMemory ? Number(usedMemory[1]) : null,
+  };
+}
+
 module.exports = {
   connect,
   createNote,
   consumeNote,
+  recordStats,
+  dailyStats,
+  currentStats,
   saveImage,
   readImage,
   deleteImage,

@@ -577,6 +577,260 @@ input[type="file"]::-webkit-file-upload-button:hover {
   color: var(--ink);
 }
 
+/* Admin stats ------------------------------------------------------------ */
+
+.page-admin h2 {
+  margin: 0;
+  font-family: var(--font-display);
+  font-style: italic;
+  font-weight: 400;
+  font-size: 1.5rem;
+  line-height: 1.2;
+}
+
+.stats-section {
+  display: flex;
+  flex-direction: column;
+  gap: 1rem;
+}
+
+.stats-section + .stats-section {
+  margin-top: 1rem;
+}
+
+.section-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem 1rem;
+}
+
+.range {
+  display: flex;
+}
+
+.range a {
+  padding: 0.2rem 0.7rem;
+  border: 1px solid var(--line);
+  color: var(--muted);
+  font-size: 0.8125rem;
+  text-decoration: none;
+  transition:
+    color 0.15s ease,
+    border-color 0.15s ease;
+}
+
+/* Neighbours share one hairline; the raised one shows its full border. */
+.range a + a {
+  margin-left: -1px;
+}
+
+.range a:hover {
+  position: relative;
+  color: var(--ink);
+  border-color: var(--muted);
+}
+
+.range a[aria-current="page"] {
+  position: relative;
+  background: var(--ink);
+  border-color: var(--ink);
+  color: var(--canvas);
+}
+
+/* The 1px grid gaps let the --line background through as hairlines. */
+.tiles {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 1px;
+  margin: 0;
+  background: var(--line);
+  border: 1px solid var(--line);
+}
+
+.tile {
+  display: flex;
+  flex-direction: column;
+  gap: 0.15rem;
+  padding: 0.75rem 1rem;
+  background: var(--canvas);
+}
+
+.tile dt,
+.tile-detail {
+  color: var(--muted);
+  font-size: 0.8125rem;
+}
+
+.tile dd {
+  margin: 0;
+}
+
+.tile-value {
+  font-size: 1.75rem;
+  font-weight: 500;
+  line-height: 1.25;
+  font-variant-numeric: tabular-nums;
+}
+
+.tile-detail.warning {
+  color: var(--error);
+}
+
+.meter {
+  display: block;
+  width: 100%;
+  height: 4px;
+  margin: 0.35rem 0 0.15rem;
+}
+
+.meter-track {
+  fill: var(--line);
+}
+
+.meter-fill {
+  fill: var(--ink);
+}
+
+.chart {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+  margin: 0.5rem 0 0;
+}
+
+.chart-title {
+  font-size: 0.875rem;
+}
+
+.chart-body {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 0.35rem 0.5rem;
+}
+
+/* The negative margins centre the outer labels on the top and bottom lines. */
+.chart-y {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  margin: -0.5rem 0;
+  line-height: 1rem;
+  text-align: right;
+}
+
+.chart-y,
+.chart-x {
+  color: var(--muted);
+  font-size: 0.75rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.chart-x {
+  grid-column: 2;
+  display: flex;
+  justify-content: space-between;
+}
+
+.chart-plot {
+  position: relative;
+}
+
+.chart-plot svg {
+  display: block;
+  width: 100%;
+  height: auto;
+  overflow: visible;
+}
+
+.chart-grid {
+  stroke: var(--line);
+  vector-effect: non-scaling-stroke;
+}
+
+.chart-base {
+  stroke: var(--muted);
+}
+
+.chart-bar {
+  fill: var(--ink);
+}
+
+.chart-day.is-active .chart-hit {
+  fill: var(--line);
+}
+
+.chart-tip {
+  position: absolute;
+  top: 0;
+  left: 0;
+  z-index: 1;
+  padding: 0.4rem 0.6rem;
+  background: var(--canvas);
+  border: 1px solid var(--line);
+  font-size: 0.75rem;
+  line-height: 1.5;
+  white-space: nowrap;
+  pointer-events: none;
+}
+
+.chart-tip strong {
+  display: block;
+  font-weight: 600;
+}
+
+.chart-tip div + div {
+  color: var(--muted);
+}
+
+.table-view summary {
+  color: var(--muted);
+  font-size: 0.875rem;
+  cursor: pointer;
+}
+
+.table-view summary:hover {
+  color: var(--ink);
+}
+
+.table-scroll {
+  margin-top: 0.75rem;
+  overflow-x: auto;
+}
+
+.stats-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.8125rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.stats-table th,
+.stats-table td {
+  padding: 0.35rem 0 0.35rem 1rem;
+  border-bottom: 1px solid var(--line);
+  text-align: right;
+  white-space: nowrap;
+}
+
+.stats-table th {
+  font-weight: 400;
+}
+
+.stats-table thead th {
+  color: var(--muted);
+}
+
+.stats-table th:first-child {
+  padding-left: 0;
+  text-align: left;
+}
+
+.stats-table .zero {
+  color: var(--muted);
+}
+
 /* Responsive ------------------------------------------------------------- */
 
 /* 16px keeps iOS Safari from zooming in when a field gains focus. */
