@@ -2,6 +2,19 @@
 // inline styles or scripts, so the charts are plain SVG styled by style.css,
 // and public/stats.js adds their tooltips.
 
+const crypto = require('crypto');
+const fs = require('fs');
+const path = require('path');
+
+// Content-hashed so a deploy changes the URLs: caches in front of the app can
+// otherwise keep serving the previous style.css for this page.
+const assetUrl = (file) => {
+  const hash = crypto.createHash('sha256').update(fs.readFileSync(path.join(__dirname, 'public', file)));
+  return `/${file}?v=${hash.digest('hex').slice(0, 10)}`;
+};
+const STYLE_URL = assetUrl('style.css');
+const SCRIPT_URL = assetUrl('stats.js');
+
 const esc = (value) => String(value).replace(/[&<>"']/g, (char) => `&#${char.charCodeAt(0)};`);
 const num = (n) => n.toLocaleString('en-US');
 const round = (n) => Math.round(n * 100) / 100;
@@ -211,8 +224,8 @@ function renderAdminPage({ current, daily, days, ranges }) {
   <link rel="icon" type="image/svg+xml" href="/favicons/favicon.svg" />
   <link rel="shortcut icon" href="/favicon.ico" />
   <link rel="apple-touch-icon" sizes="180x180" href="/favicons/apple-touch-icon.png" />
-  <link rel="stylesheet" href="/style.css" />
-  <script src="/stats.js" defer></script>
+  <link rel="stylesheet" href="${STYLE_URL}" />
+  <script src="${SCRIPT_URL}" defer></script>
 </head>
 
 <body>
