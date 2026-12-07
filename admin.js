@@ -49,6 +49,10 @@ const breakdown = (parts) =>
     .map(([n, label]) => `${num(n)} ${label}`)
     .join(' · ');
 
+const meter = (share) =>
+  '<dd><svg class="meter" viewBox="0 0 100 4" preserveAspectRatio="none" aria-hidden="true">' +
+  `<rect class="meter-track" width="100" height="4"/><rect class="meter-fill" width="${round(Math.min(Math.max(share, 0), 1) * 100)}" height="4"/>` +
+  '</svg></dd>';
 const detail = (text, className = 'tile-detail') => (text ? `<dd class="${className}">${esc(text)}</dd>` : '');
 const tile = (label, value, ...details) =>
   `<div class="tile"><dt>${esc(label)}</dt><dd class="tile-value">${esc(value)}</dd>${details.join('')}</div>`;
@@ -121,11 +125,7 @@ function chart({ title, field, daily, ticks, tip }) {
 
 function renderAdminPage({ current, daily, days, ranges }) {
   const remainingImageBytes = Math.max(current.maxImageBytes - current.reservedImageBytes, 0);
-  const imageShare = Math.min(current.reservedImageBytes / current.maxImageBytes, 1);
-  const meter =
-    '<dd><svg class="meter" viewBox="0 0 100 4" preserveAspectRatio="none" aria-hidden="true">' +
-    `<rect class="meter-track" width="100" height="4"/><rect class="meter-fill" width="${round(imageShare * 100)}" height="4"/>` +
-    '</svg></dd>';
+  const redisCap = current.redisMemoryBytes !== null && current.redisMaxMemoryBytes > 0;
 
   const nowTiles = [
     tile(
@@ -136,7 +136,7 @@ function renderAdminPage({ current, daily, days, ranges }) {
     tile(
       'Stored images',
       num(current.imageFiles),
-      meter,
+      meter(current.reservedImageBytes / current.maxImageBytes),
       detail(`${bytes(current.reservedImageBytes)} of ${bytes(current.maxImageBytes)} cap`)
     ),
     tile(
@@ -149,7 +149,8 @@ function renderAdminPage({ current, daily, days, ranges }) {
     tile(
       'Redis memory',
       current.redisMemoryBytes === null ? '—' : bytes(current.redisMemoryBytes),
-      detail('notes and counters')
+      redisCap ? meter(current.redisMemoryBytes / current.redisMaxMemoryBytes) : '',
+      detail(redisCap ? `of ${bytes(current.redisMaxMemoryBytes)} cap, for notes and counters` : 'notes and counters')
     ),
   ];
 

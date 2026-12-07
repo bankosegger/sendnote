@@ -7,7 +7,7 @@ the URL fragment and never reaches the server. Ciphertext is stored in Redis
 
 ## Run locally
 
-Needs Redis; the quickest way is Docker:
+Needs Redis 7 or newer; the quickest way is Docker:
 
 ```
 docker run -d --name sendnote-redis -p 6379:6379 redis:8-alpine
@@ -24,6 +24,7 @@ npm start   # http://localhost:3000
 | `IMAGE_RATE_LIMIT` | 20 / 15 min | Per-IP image uploads |
 | `READ_RATE_LIMIT` | 60 / min | Per-IP reads |
 | `MAX_RESERVED_IMAGE_BYTES` | 256 MiB | Global image storage cap; keep below your free disk space |
+| `REDIS_MAXMEMORY` | `256mb` | Redis memory cap (`compose.yaml` only); when reached, new notes are turned away, none are evicted |
 | `TRUST_PROXY` | — | Set `1` behind a reverse proxy so rate limits see real IPs |
 | `ADMIN_PASSWORD` | — | Enables the `/admin/` stats page (Basic auth, any username) |
 

@@ -52,53 +52,61 @@ async function deleteImage(pathname) {
 const IMAGE_CLEANUP_KEY = 'image-cleanup:pending';
 const IMAGE_SIZE_PREFIX = 'image-size:';
 const IMAGE_RESERVED_BYTES_KEY = 'image-storage:reserved-bytes';
+// How long an uploaded image may wait for a note to claim it.
+const IMAGE_GRACE_SECONDS = 3600;
 const configuredMaxReservedImageBytes = Number(process.env.MAX_RESERVED_IMAGE_BYTES);
 const MAX_RESERVED_IMAGE_BYTES = Number.isFinite(configuredMaxReservedImageBytes) && configuredMaxReservedImageBytes > 0
   ? Math.floor(configuredMaxReservedImageBytes)
   : 256 * 1024 * 1024;
 
-async function reserveImageBytes(bytes) {
+const nowSeconds = () => Math.floor(Date.now() / 1000);
+
+// Reserving and releasing an image's bytes are scripts so each happens whole
+// or not at all, even once Redis hits its maxmemory (compose.yaml) and starts
+// refusing writes. Reserving is refused outright then. Releasing only frees
+// memory, so it's allowed to run (allow-oom): a release that failed midway
+// would keep the bytes counted against the cap for good.
+const RESERVE_IMAGE_SCRIPT = `#!lua
+local reserved = tonumber(redis.call('GET', KEYS[1]) or '0')
+if reserved + tonumber(ARGV[1]) > tonumber(ARGV[2]) then return 0 end
+redis.call('INCRBY', KEYS[1], ARGV[1])
+redis.call('SET', KEYS[2], ARGV[1])
+redis.call('ZADD', KEYS[3], ARGV[3], ARGV[4])
+return 1`;
+
+const RELEASE_IMAGE_SCRIPT = `#!lua flags=allow-oom
+local bytes = redis.call('GETDEL', KEYS[1])
+if bytes then redis.call('DECRBY', KEYS[2], bytes) end
+redis.call('ZREM', KEYS[3], ARGV[1])
+return 0`;
+
+// Counts the image against the cap and schedules its cleanup for when the
+// grace period runs out, unless a note claims it first (createNote).
+async function reserveImage(pathname, bytes) {
   if (!Number.isInteger(bytes) || bytes <= 0 || bytes > MAX_RESERVED_IMAGE_BYTES) return false;
 
-  const reserved = await redis.incrBy(IMAGE_RESERVED_BYTES_KEY, bytes);
-  if (reserved > MAX_RESERVED_IMAGE_BYTES) {
-    await redis.incrBy(IMAGE_RESERVED_BYTES_KEY, -bytes);
-    return false;
-  }
-  return true;
+  const reserved = await redis.eval(RESERVE_IMAGE_SCRIPT, {
+    keys: [IMAGE_RESERVED_BYTES_KEY, IMAGE_SIZE_PREFIX + pathname, IMAGE_CLEANUP_KEY],
+    arguments: [String(bytes), String(MAX_RESERVED_IMAGE_BYTES), String(nowSeconds() + IMAGE_GRACE_SECONDS), pathname],
+  });
+  return reserved === 1;
 }
 
-async function releaseImageReservation(bytes) {
-  if (Number.isInteger(bytes) && bytes > 0) {
-    await redis.incrBy(IMAGE_RESERVED_BYTES_KEY, -bytes);
-  }
+async function releaseImage(pathname) {
+  await redis.eval(RELEASE_IMAGE_SCRIPT, {
+    keys: [IMAGE_SIZE_PREFIX + pathname, IMAGE_RESERVED_BYTES_KEY, IMAGE_CLEANUP_KEY],
+    arguments: [pathname],
+  });
 }
 
-async function releaseImageBytes(pathname) {
-  const size = await redis.getDel(`${IMAGE_SIZE_PREFIX}${pathname}`);
-  if (size === null) return;
-
-  await releaseImageReservation(Number(size));
-}
-
-async function scheduleImageCleanup(pathname, ttlSeconds, bytes) {
-  const dueAt = Math.floor(Date.now() / 1000) + ttlSeconds;
-  await redis.zAdd(IMAGE_CLEANUP_KEY, { score: dueAt, value: pathname });
-  if (bytes !== undefined) await redis.set(`${IMAGE_SIZE_PREFIX}${pathname}`, String(bytes));
+// XX: only moves the cleanup of an image that's still tracked, so one that
+// was already deleted and released doesn't come back.
+async function rescheduleImageCleanup(pathname, ttlSeconds) {
+  await redis.zAdd(IMAGE_CLEANUP_KEY, { score: nowSeconds() + ttlSeconds, value: pathname }, { condition: 'XX' });
 }
 
 async function dueImageCleanups(limit = 100) {
-  const now = Math.floor(Date.now() / 1000);
-  return redis.zRange(IMAGE_CLEANUP_KEY, 0, now, { BY: 'SCORE', LIMIT: { offset: 0, count: limit } });
-}
-
-async function clearImageCleanup(pathnames) {
-  if (pathnames.length) await redis.zRem(IMAGE_CLEANUP_KEY, pathnames);
-}
-
-async function deleteImageReservation(pathname) {
-  await releaseImageBytes(pathname);
-  await clearImageCleanup([pathname]);
+  return redis.zRange(IMAGE_CLEANUP_KEY, 0, nowSeconds(), { BY: 'SCORE', LIMIT: { offset: 0, count: limit } });
 }
 
 async function createNote(id, { ciphertext, iv, password, image }, mode) {
@@ -108,11 +116,10 @@ async function createNote(id, { ciphertext, iv, password, image }, mode) {
   if (image) payload.image = image; // { pathname, iv }
   await redis.set(key, JSON.stringify(payload), { expiration: { type: 'EX', value: TTL_SECONDS[mode] } });
 
-  // An orphan safety net (upload happened but note creation never followed)
-  // already scheduled a 1-hour cleanup for this pathname when it was
-  // uploaded (see POST /api/images) — this overwrites it with the note's
-  // real TTL now that we know the image is actually attached to a note.
-  if (image) await scheduleImageCleanup(image.pathname, TTL_SECONDS[mode]);
+  // The upload scheduled this image's cleanup for when its grace period runs
+  // out, in case no note ever claimed it (reserveImage); now it lives as long
+  // as its note.
+  if (image) await rescheduleImageCleanup(image.pathname, TTL_SECONDS[mode]);
 }
 
 // Burn-after-read notes are looked up with an atomic GETDEL so two
@@ -169,6 +176,7 @@ async function currentStats() {
     fs.statfs(IMAGE_DIR),
   ]);
   const usedMemory = /^used_memory:(\d+)/m.exec(memoryInfo);
+  const maxMemory = /^maxmemory:(\d+)/m.exec(memoryInfo);
   return {
     burnNotes,
     timedNotes,
@@ -177,6 +185,7 @@ async function currentStats() {
     maxImageBytes: MAX_RESERVED_IMAGE_BYTES,
     diskFreeBytes: disk.bavail * disk.bsize,
     redisMemoryBytes: usedMemory ? Number(usedMemory[1]) : null,
+    redisMaxMemoryBytes: maxMemory ? Number(maxMemory[1]) : 0, // 0: no cap
   };
 }
 
@@ -190,9 +199,7 @@ module.exports = {
   saveImage,
   readImage,
   deleteImage,
-  scheduleImageCleanup,
+  reserveImage,
+  releaseImage,
   dueImageCleanups,
-  reserveImageBytes,
-  releaseImageReservation,
-  deleteImageReservation,
 };

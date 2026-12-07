@@ -65,8 +65,9 @@ app.use('/api', (req, res, next) => {
 });
 
 // Counters only feed the admin page, so a failing one must not fail the
-// request it counts.
-const tally = (...fields) => store.recordStats(...fields).catch((err) => console.error('stats failed', err));
+// request it counts. Just the message: with Redis full, every request fails
+// one, and the stack only points into the Redis client.
+const tally = (...fields) => store.recordStats(...fields).catch((err) => console.error('stats failed:', err.message));
 
 // express-rate-limit's default response, plus a tally.
 function onRateLimited(req, res, next, options) {
@@ -105,7 +106,7 @@ const imageLimiter = rateLimit({
 // under a fresh IV — see public/crypto.js) and uploads the raw ciphertext
 // here, ahead of note creation, so it never has to pass through our JSON
 // body parser or its 1mb limit. If the note is never actually created, the
-// 1-hour cleanup scheduled below still reclaims it (see store.js).
+// cleanup that reserving it scheduled still reclaims it (see store.js).
 app.post(
   '/api/images',
   imageLimiter,
@@ -119,18 +120,11 @@ app.post(
         return res.status(400).json({ error: 'image too large' });
       }
 
-      if (!(await store.reserveImageBytes(req.body.length))) {
-        return res.status(413).json({ error: 'image storage limit reached' });
-      }
-
       const burn = req.query.burn === '1';
       const pathname = `${burn ? 'burn' : 'ttl'}/${crypto.randomBytes(16).toString('hex')}`;
 
-      try {
-        await store.scheduleImageCleanup(pathname, 3600, req.body.length);
-      } catch (err) {
-        await store.releaseImageReservation(req.body.length);
-        throw err;
+      if (!(await store.reserveImage(pathname, req.body.length))) {
+        return res.status(413).json({ error: 'image storage limit reached' });
       }
       // Written only once tracked, so after a crash or failed write the
       // cleanup sweep still reclaims both the file and its reserved bytes.
@@ -163,7 +157,7 @@ app.get('/api/images', readLimiter, async (req, res, next) => {
     if (pathname.startsWith('burn/')) {
       try {
         await store.deleteImage(pathname);
-        await store.deleteImageReservation(pathname);
+        await store.releaseImage(pathname);
       } catch (err) {
         console.error('image cleanup failed', err);
       }
@@ -394,6 +388,11 @@ app.use((err, req, res, next) => {
       .status(err.status)
       .json({ error: err.type === 'entity.too.large' ? 'request body too large' : 'malformed request body' });
   }
+  // Redis at its maxmemory (compose.yaml) refuses new data until notes expire.
+  if (/^OOM /.test(err.message)) {
+    console.error('redis is full:', err.message);
+    return res.status(503).json({ error: 'The server is full right now. Try again later.' });
+  }
   console.error(err);
   res.status(500).json({ error: 'internal error' });
 });
@@ -405,7 +404,7 @@ async function cleanupDueImages() {
   for (const pathname of await store.dueImageCleanups()) {
     try {
       await store.deleteImage(pathname);
-      await store.deleteImageReservation(pathname);
+      await store.releaseImage(pathname);
     } catch (err) {
       console.error('image cleanup failed', pathname, err);
     }

@@ -21,7 +21,9 @@ services:
   redis:
     image: redis:8-alpine
     restart: unless-stopped
-    command: redis-server --appendonly yes
+    # Once full, Redis turns new notes away (noeviction) rather than dropping
+    # existing ones, and the rest of the host keeps its memory.
+    command: redis-server --appendonly yes --maxmemory ${REDIS_MAXMEMORY:-256mb} --maxmemory-policy noeviction
     volumes:
       - redis:/data
 
