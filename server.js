@@ -13,8 +13,12 @@ const app = express();
 const PORT = process.env.PORT || 3000;
 const IMAGE_CLEANUP_INTERVAL_MS = 5 * 60 * 1000;
 
-const MAX_CIPHERTEXT_B64_LEN = 200_000; // ~150KB plaintext ceiling per note
-const MAX_IMAGE_BYTES = 8 * 1024 * 1024; // ciphertext is ~plaintext size, so this is the effective image size cap
+// Both caps are on plaintext, which the clients check before uploading
+// anything; AES-GCM adds a 16-byte tag to each ciphertext.
+const GCM_TAG_BYTES = 16;
+const MAX_NOTE_BYTES = 150_000;
+const MAX_CIPHERTEXT_B64_LEN = Math.ceil((MAX_NOTE_BYTES + GCM_TAG_BYTES) / 3) * 4;
+const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
 const IV_B64_LEN = 16; // base64 length of the client's 12-byte AES-GCM IV (public/crypto.js)
 const SALT_B64_LEN = 24; // base64 length of the client's 16-byte PBKDF2 salt (public/crypto.js)
 const TTL_OPTIONS = new Set(['burn', '1h', '1d', '7d']);
@@ -53,6 +57,13 @@ app.use(
 app.use(express.json({ limit: '1mb' }));
 app.use(express.static(path.join(__dirname, 'public')));
 
+// A cache in front of the app that kept a copy of a read-once note would
+// serve it a second time.
+app.use('/api', (req, res, next) => {
+  res.set('Cache-Control', 'no-store');
+  next();
+});
+
 // Counters only feed the admin page, so a failing one must not fail the
 // request it counts.
 const tally = (...fields) => store.recordStats(...fields).catch((err) => console.error('stats failed', err));
@@ -65,7 +76,7 @@ function onRateLimited(req, res, next, options) {
 
 const createLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
-  max: Number(process.env.CREATE_RATE_LIMIT || 30),
+  limit: Number(process.env.CREATE_RATE_LIMIT || 30),
   standardHeaders: true,
   legacyHeaders: false,
   message: { error: 'Too many notes created from this address. Try again later.' },
@@ -74,7 +85,7 @@ const createLimiter = rateLimit({
 
 const readLimiter = rateLimit({
   windowMs: 60 * 1000,
-  max: Number(process.env.READ_RATE_LIMIT || 60),
+  limit: Number(process.env.READ_RATE_LIMIT || 60),
   standardHeaders: true,
   legacyHeaders: false,
   message: { error: 'Too many requests. Slow down.' },
@@ -83,7 +94,7 @@ const readLimiter = rateLimit({
 
 const imageLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
-  max: Number(process.env.IMAGE_RATE_LIMIT || 20),
+  limit: Number(process.env.IMAGE_RATE_LIMIT || 20),
   standardHeaders: true,
   legacyHeaders: false,
   message: { error: 'Too many images uploaded from this address. Try again later.' },
@@ -104,7 +115,7 @@ app.post(
       if (!Buffer.isBuffer(req.body) || req.body.length === 0) {
         return res.status(400).json({ error: 'image data required' });
       }
-      if (req.body.length > MAX_IMAGE_BYTES) {
+      if (req.body.length > MAX_IMAGE_BYTES + GCM_TAG_BYTES) {
         return res.status(400).json({ error: 'image too large' });
       }
 
@@ -189,6 +200,12 @@ app.post('/api/notes', createLimiter, async (req, res, next) => {
     if (!/^[A-Za-z0-9+/]+=*$/.test(ciphertext) || !/^[A-Za-z0-9+/]+$/.test(iv)) {
       return res.status(400).json({ error: 'ciphertext and iv must be base64' });
     }
+    // Rejected rather than defaulted, so a client never reports an expiry
+    // the note doesn't have.
+    if (ttl !== undefined && !TTL_OPTIONS.has(ttl)) {
+      return res.status(400).json({ error: 'invalid ttl' });
+    }
+    const mode = ttl ?? 'burn';
 
     // password is never sent — only the non-secret PBKDF2 salt/iterations
     // the browser derived the key with, so a later viewer can re-derive it.
@@ -217,6 +234,9 @@ app.post('/api/notes', createLimiter, async (req, res, next) => {
       if (
         typeof pathname !== 'string' ||
         !IMAGE_PATHNAME_RE.test(pathname) ||
+        // A burn image is deleted on its first download, so it must not end
+        // up on a timed note that can be opened again, nor the reverse.
+        !pathname.startsWith(mode === 'burn' ? 'burn/' : 'ttl/') ||
         typeof imageIv !== 'string' ||
         imageIv.length !== IV_B64_LEN ||
         !/^[A-Za-z0-9+/]+$/.test(imageIv)
@@ -226,7 +246,6 @@ app.post('/api/notes', createLimiter, async (req, res, next) => {
       imageMeta = { pathname, iv: imageIv };
     }
 
-    const mode = TTL_OPTIONS.has(ttl) ? ttl : 'burn';
     const id = crypto.randomBytes(16).toString('base64url');
 
     await store.createNote(id, { ciphertext, iv, password: passwordMeta, image: imageMeta }, mode);
@@ -323,7 +342,7 @@ const sha256 = (value) => crypto.createHash('sha256').update(value).digest();
 
 const adminLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
-  max: 20,
+  limit: 20,
   skipSuccessfulRequests: true, // only failed logins count
   standardHeaders: true,
   legacyHeaders: false,
@@ -365,15 +384,15 @@ app.get(
   }
 );
 
-// Last-resort error handler: never leak stack traces (malformed JSON bodies
-// land here as SyntaxError from the express.json parser; Redis failures land
-// here too).
+// Last-resort error handler: never leak stack traces. Body parser errors
+// (malformed JSON, oversized or aborted uploads) carry a type and a 4xx
+// status and are the client's doing; anything else, like a Redis failure, is
+// ours and gets logged.
 app.use((err, req, res, next) => {
-  if (err.type === 'entity.too.large') {
-    return res.status(413).json({ error: 'request body too large' });
-  }
-  if (err.type === 'entity.parse.failed' || err instanceof SyntaxError) {
-    return res.status(400).json({ error: 'malformed request body' });
+  if (err.type && err.status < 500) {
+    return res
+      .status(err.status)
+      .json({ error: err.type === 'entity.too.large' ? 'request body too large' : 'malformed request body' });
   }
   console.error(err);
   res.status(500).json({ error: 'internal error' });
