@@ -52,7 +52,8 @@ async function deleteImage(pathname) {
 const IMAGE_CLEANUP_KEY = 'image-cleanup:pending';
 const IMAGE_SIZE_PREFIX = 'image-size:';
 const IMAGE_RESERVED_BYTES_KEY = 'image-storage:reserved-bytes';
-// How long an uploaded image may wait for a note to claim it.
+// How long an image may wait for a note to claim it after upload, or for its
+// reader to download it once its read-once note is burned.
 const IMAGE_GRACE_SECONDS = 3600;
 const configuredMaxReservedImageBytes = Number(process.env.MAX_RESERVED_IMAGE_BYTES);
 const MAX_RESERVED_IMAGE_BYTES = Number.isFinite(configuredMaxReservedImageBytes) && configuredMaxReservedImageBytes > 0
@@ -127,7 +128,19 @@ async function createNote(id, { ciphertext, iv, password, image }, mode) {
 // it. Timed notes are a plain GET and are left for Redis's own TTL to expire.
 async function consumeNote(id) {
   const burned = await redis.getDel(burnKey(id));
-  if (burned) return { ...JSON.parse(burned), burnAfterRead: true };
+  if (burned) {
+    const note = JSON.parse(burned);
+    // Only this reader can ever learn where the image is, and their client
+    // downloads it right away. If it doesn't (wrong password, closed tab),
+    // nobody else can, so the file needn't wait out the note's 7 days. Best
+    // effort: the note is already gone, so this mustn't fail the read.
+    if (note.image) {
+      await rescheduleImageCleanup(note.image.pathname, IMAGE_GRACE_SECONDS).catch((err) =>
+        console.error('image cleanup failed:', err.message)
+      );
+    }
+    return { ...note, burnAfterRead: true };
+  }
 
   const timed = await redis.get(ttlKey(id));
   if (timed) return { ...JSON.parse(timed), burnAfterRead: false };
