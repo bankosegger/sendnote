@@ -30,6 +30,18 @@ const ALLOWED_NOTE_BODY_KEYS = new Set(['ciphertext', 'iv', 'ttl', 'password', '
 // exact shape also keeps client-supplied pathnames inside IMAGE_DIR (store.js).
 const IMAGE_PATHNAME_RE = /^(burn|ttl)\/[a-f0-9]{32}$/;
 
+const DEFAULT_ORIGIN = 'https://send.phib.fyi';
+const HOST_RE = /^(?:[A-Za-z0-9.-]+|\[[0-9A-Fa-f:.]+\])(?::\d{1,5})?$/;
+const readSource = (file) => fs.readFileSync(path.join(__dirname, file), 'utf8').replace(/\r\n/g, '\n');
+
+// Host is client-controlled: only a well-formed one is used, and every
+// response that carries it is no-store, so a forged one isn't cached for
+// anyone else.
+function requestOrigin(req) {
+  const host = req.get('host');
+  return host && HOST_RE.test(host) ? `${req.protocol}://${host}` : DEFAULT_ORIGIN;
+}
+
 // Set TRUST_PROXY=1 when running behind a reverse proxy (nginx, Caddy, etc.)
 // so req.ip / rate limiting see the real client IP from X-Forwarded-For.
 if (process.env.TRUST_PROXY === '1') {
@@ -55,6 +67,19 @@ app.use(
 );
 
 app.use(express.json({ limit: '1mb' }));
+
+// The app page, with this server's origin filled in where link previews need
+// an absolute URL. Registered ahead of express.static, which would serve the
+// raw file for / and /index.html. /n/:id is the same page; the client routes
+// on the path.
+const indexHtml = readSource('public/index.html');
+app.get(['/', '/index.html', '/n/:id'], (req, res) => {
+  res
+    .set('Cache-Control', 'no-store')
+    .type('html')
+    .send(indexHtml.replace(/__SENDNOTE_URL__/g, requestOrigin(req)));
+});
+
 app.use(express.static(path.join(__dirname, 'public')));
 
 // A cache in front of the app that kept a copy of a read-once note would
@@ -274,18 +299,11 @@ app.get('/api/notes/:id', readLimiter, async (req, res, next) => {
   }
 });
 
-// Client-side routing: /n/:id is handled by the SPA.
-app.get('/n/:id', (req, res) => {
-  res.sendFile(path.join(__dirname, 'public', 'index.html'));
-});
-
 // CLI distribution: `curl -fsSL <origin>/install.sh | sh` (or install.ps1 on
 // Windows) downloads /cli.js, a standalone build of bin/sendnote.js with the
 // modules it shares with the browser inlined. All three have this server's
 // origin baked in so the installed CLI points back here without any
 // configuration.
-const HOST_RE = /^(?:[A-Za-z0-9.-]+|\[[0-9A-Fa-f:.]+\])(?::\d{1,5})?$/;
-const readSource = (file) => fs.readFileSync(path.join(__dirname, file), 'utf8').replace(/\r\n/g, '\n');
 const inlineModule = (file) =>
   `(() => { const module = { exports: {} };\n${readSource(file)}\nreturn module.exports; })()`;
 let distFiles;
@@ -318,10 +336,7 @@ function getDistFiles() {
 }
 
 app.get(['/cli.js', '/install.sh', '/install.ps1'], readLimiter, (req, res) => {
-  const host = req.get('host');
-  // Host is client-controlled; only a well-formed one is baked into the
-  // scripts, and no-store keeps a forged one from being cached for others.
-  const origin = host && HOST_RE.test(host) ? `${req.protocol}://${host}` : 'https://send.phib.fyi';
+  const origin = requestOrigin(req);
   const { type, body } = getDistFiles()[req.path];
   res
     .set('Content-Type', `${type}; charset=utf-8`)
