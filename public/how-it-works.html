@@ -76,7 +76,9 @@
       <h2>Images are encrypted too</h2>
       <p>
         An attached image is encrypted in your browser with the same key as the note text,
-        under its own random IV, before it ever leaves your device. The encrypted bytes are
+        under its own random IV, before it ever leaves your device. First, though, its
+        metadata is removed, such as the location and time a photo was taken and the
+        device it was taken with. The encrypted bytes are
         stored as a separate file — not in the same database as the note text, since images
         don't fit well in it — and only a reference to that file is stored alongside your note.
         The server that stores it never has the key, so it never sees the image either.

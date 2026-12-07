@@ -8,6 +8,7 @@ const fs = require('fs');
 const path = require('path');
 const { parseArgs } = require('util');
 const SendNoteCrypto = require('../public/crypto.js');
+const stripImageMetadata = require('../public/strip-metadata.js');
 const { version } = require('../package.json');
 
 const MAX_NOTE_BYTES = 150_000; // must match server.js
@@ -30,7 +31,8 @@ Usage:
 Send options:
   -t, --ttl <ttl>        burn (default, one read), 1h, 1d or 7d
   -p, --password         Protect with a password instead of a key in the link
-  -i, --image <file>     Attach an image (max ${MAX_IMAGE_BYTES / 1024 / 1024}MB)
+  -i, --image <file>     Attach a JPEG, PNG, WebP or GIF image (max ${MAX_IMAGE_BYTES / 1024 / 1024}MB),
+                         minus its metadata (EXIF, location and the like)
   -s, --server <url>     Server to use (default: $SENDNOTE_URL or ${DEFAULT_SERVER})
 
 Read options:
@@ -94,7 +96,12 @@ async function send(textArgs, opts) {
     if (stat.size > MAX_IMAGE_BYTES) {
       throw new CliError(`Image is too large (max ${MAX_IMAGE_BYTES / 1024 / 1024}MB).`);
     }
-    imageBytes = fs.readFileSync(opts.image);
+    imageBytes = stripImageMetadata(fs.readFileSync(opts.image));
+    if (!imageBytes) {
+      throw new CliError(
+        'Only JPEG, PNG, WebP and GIF images can be attached: their metadata (like where a photo was taken) has to be removed first.'
+      );
+    }
   }
 
   // Ask for the password before reading the note from stdin: once a TTY

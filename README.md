@@ -2,8 +2,10 @@
 
 Self-destructing, end-to-end encrypted notes. Notes (and optional image
 attachments) are encrypted in the browser with AES-256-GCM; the key lives in
-the URL fragment and never reaches the server. Ciphertext is stored in Redis
-(notes, with a TTL matching the chosen expiry) and as files on disk (images).
+the URL fragment and never reaches the server. Images lose their metadata
+(EXIF with its location, XMP, comments, ...) before they're encrypted.
+Ciphertext is stored in Redis (notes, with a TTL matching the chosen expiry)
+and as files on disk (images).
 
 ## Run locally
 

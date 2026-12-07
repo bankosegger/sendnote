@@ -9,17 +9,34 @@
 
   // Large photos (phone cameras routinely produce 5-8MB files) dominate
   // upload time, especially on a slow uplink. Downscale/recompress before
-  // encrypting so a typical photo shrinks to a few hundred KB. GIFs are left
-  // alone since a canvas redraw would collapse them to their first frame.
-  async function maybeDownscaleImage(file) {
-    if (file.type === 'image/gif' || file.size < IMAGE_SKIP_DOWNSCALE_BELOW_BYTES) return file;
+  // encrypting so a typical photo shrinks to a few hundred KB. Any other image
+  // keeps its pixels and only loses its metadata (public/strip-metadata.js),
+  // which on a phone photo includes where it was taken. GIFs are never
+  // redrawn, since that would collapse them to their first frame.
+  async function prepareImage(file) {
+    if (file.type !== 'image/gif' && file.size >= IMAGE_SKIP_DOWNSCALE_BELOW_BYTES) {
+      const smaller = await redrawAsJpeg(file, { onlyToShrink: true });
+      if (smaller && smaller.size < file.size) return smaller;
+    }
+    const stripped = stripImageMetadata(await file.arrayBuffer());
+    if (stripped) return new Blob([stripped], { type: file.type });
+    // Formats it can't clean up in place (AVIF, HEIC, ...) are redrawn instead.
+    const redrawn = await redrawAsJpeg(file, { onlyToShrink: false });
+    if (redrawn) return redrawn;
+    throw new Error(
+      "This browser can't open that image, so it can't remove its metadata (like where a photo was taken). Try a JPEG or PNG."
+    );
+  }
 
+  // A canvas keeps nothing but the pixels. Null if the browser can't decode
+  // the image, or when onlyToShrink and it's within both IMAGE_MAX_DIMENSION
+  // and the upload cap already.
+  async function redrawAsJpeg(file, { onlyToShrink }) {
     let bitmap;
     try {
       bitmap = await createImageBitmap(file);
       const scale = Math.min(1, IMAGE_MAX_DIMENSION / Math.max(bitmap.width, bitmap.height));
-      // Re-encoded at full size only when it's too large to send as it is.
-      if (scale >= 1 && file.size <= MAX_IMAGE_BYTES) return file;
+      if (onlyToShrink && scale >= 1 && file.size <= MAX_IMAGE_BYTES) return null;
 
       const canvas = document.createElement('canvas');
       canvas.width = Math.round(bitmap.width * scale);
@@ -30,10 +47,9 @@
       ctx.fillRect(0, 0, canvas.width, canvas.height);
       ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
 
-      const blob = await new Promise((resolve) => canvas.toBlob(resolve, 'image/jpeg', IMAGE_JPEG_QUALITY));
-      return blob && blob.size < file.size ? blob : file;
+      return await new Promise((resolve) => canvas.toBlob(resolve, 'image/jpeg', IMAGE_JPEG_QUALITY));
     } catch {
-      return file; // decode/canvas failure - fall back to uploading the original
+      return null;
     } finally {
       bitmap?.close?.();
     }
@@ -195,7 +211,7 @@
         let imageBytes;
         if (imageFile) {
           createBtnLabel.textContent = 'Preparing image…';
-          const uploadFile = await maybeDownscaleImage(imageFile);
+          const uploadFile = await prepareImage(imageFile);
           if (uploadFile.size > MAX_IMAGE_BYTES) {
             throw new Error(`Image is too large (max ${MAX_IMAGE_BYTES / 1024 / 1024}MB).`);
           }
