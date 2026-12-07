@@ -10,6 +10,7 @@ const { parseArgs } = require('util');
 const SendNoteCrypto = require('../public/crypto.js');
 const { version } = require('../package.json');
 
+const MAX_NOTE_BYTES = 150_000; // must match server.js
 const MAX_IMAGE_BYTES = 8 * 1024 * 1024; // must match server.js
 const TTL_OPTIONS = ['burn', '1h', '1d', '7d']; // must match server.js
 const TTL_LABELS = { '1h': '1 hour', '1d': '1 day', '7d': '7 days' };
@@ -104,6 +105,9 @@ async function send(textArgs, opts) {
   if (!text.trim() && !imageBytes) {
     throw new CliError('Write something or attach an image first.');
   }
+  if (Buffer.byteLength(text) > MAX_NOTE_BYTES) {
+    throw new CliError(`Note is too long (max ${MAX_NOTE_BYTES / 1000} KB).`);
+  }
 
   const { ciphertextB64, ivB64, keyFragment, password: passwordMeta, key } = await SendNoteCrypto.encrypt(
     text,
@@ -140,7 +144,7 @@ async function send(textArgs, opts) {
   process.stdout.write(`${link}\n`);
   const expiryText =
     opts.ttl === 'burn'
-      ? 'This link works exactly once, then the note is deleted.'
+      ? 'This link works exactly once, then the note is deleted. Unopened, it expires after 7 days.'
       : `This link works until it expires (${TTL_LABELS[opts.ttl]}).`;
   status(passwordMeta ? `${expiryText} Share the password separately.` : expiryText);
 }
@@ -158,10 +162,15 @@ async function read(args, opts) {
   if (!match) throw new CliError('That is not a valid sendnote link.');
   const id = match[1];
   const keyFragment = url.hash.slice(1);
+  const noteKey = SendNoteCrypto.keyFromFragment(keyFragment);
   const hasPassword = url.searchParams.get('p') === '1';
 
-  if (!hasPassword && !keyFragment) {
-    throw new CliError('This link is missing its decryption key and cannot be opened.');
+  if (!hasPassword && !noteKey) {
+    throw new CliError(
+      keyFragment
+        ? 'This link is incomplete or damaged, so it cannot be opened. Ask the sender for the full link.'
+        : 'This link is missing its decryption key and cannot be opened.'
+    );
   }
 
   // Prompt before fetching: for a burn note the fetch itself destroys it.
@@ -185,10 +194,13 @@ async function read(args, opts) {
           note.password.salt,
           note.password.iterations
         )
-      : await SendNoteCrypto.decrypt(note.ciphertext, note.iv, keyFragment));
+      : await SendNoteCrypto.decrypt(note.ciphertext, note.iv, noteKey));
   } catch {
+    if (!note.password) throw new CliError('Failed to decrypt this note — the link may be broken.');
     throw new CliError(
-      note.password ? 'Incorrect password.' : 'Failed to decrypt this note — the link may be broken.'
+      note.burnAfterRead
+        ? 'Incorrect password. This note could only be opened once, so it is gone now.'
+        : 'Incorrect password.'
     );
   }
 
