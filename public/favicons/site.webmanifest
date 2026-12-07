@@ -1,6 +1,7 @@
 {
   "name": "sendnote",
   "short_name": "sendnote",
+  "start_url": "/",
   "icons": [
     {
       "src": "/favicons/web-app-manifest-192x192.png",

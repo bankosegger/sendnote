@@ -40,6 +40,10 @@
       <p class="tag">Private notes, encrypted in your browser.</p>
     </header>
 
+    <noscript>
+      <p class="error">sendnote needs JavaScript: notes are encrypted and decrypted right here in your browser.</p>
+    </noscript>
+
     <div class="compose-layout">
       <textarea id="note-input" placeholder="Write your note…" maxlength="150000" autofocus hidden></textarea>
 
@@ -60,7 +64,7 @@
         <div class="option-row option-stack">
           <div class="row">
             <label id="password-toggle-label">Password protection</label>
-            <button type="button" id="password-toggle" class="toggle-btn" aria-pressed="false">Off</button>
+            <button type="button" id="password-toggle" class="toggle-btn" aria-pressed="false" aria-labelledby="password-toggle-label">Off</button>
           </div>
           <div id="password-field" class="password-field" hidden>
             <input type="password" id="note-password" placeholder="Password" autocomplete="new-password" />
@@ -83,7 +87,7 @@
         <span class="spinner" id="create-btn-spinner" hidden></span>
         <span id="create-btn-label">Encrypt &amp; create link</span>
       </button>
-      <p id="compose-error" class="error" hidden></p>
+      <p id="compose-error" class="error" role="alert" hidden></p>
       </section>
     </div>
 
@@ -116,16 +120,16 @@
           <span id="reveal-btn-label">View note</span>
         </button>
       </div>
-      <div id="reveal-content" hidden>
+      <div id="reveal-content" tabindex="-1" hidden>
         <pre id="revealed-text"></pre>
         <p id="revealed-image-loading" class="muted small" hidden>
           <span class="spinner" id="revealed-image-spinner"></span>
           Loading attached image…
         </p>
-        <img id="revealed-image" class="image-preview" hidden alt="Attached image" />
+        <img id="revealed-image" class="revealed-image" hidden alt="Attached image" />
         <p id="reveal-status" class="muted small"></p>
       </div>
-      <p id="reveal-error" class="error" hidden></p>
+      <p id="reveal-error" class="error" role="alert" hidden></p>
     </section>
   </main>
 

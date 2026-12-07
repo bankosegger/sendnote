@@ -52,7 +52,7 @@
           server, so it's only ever seen by whoever opens the link.</li>
       </ul>
       <p>
-        This is called <a href="https://developer.mozilla.org/en-US/docs/Web/URI/Reference/Fragment" target="_blank"
+        This is called a <a href="https://developer.mozilla.org/en-US/docs/Web/URI/Reference/Fragment" target="_blank"
           rel="noopener">fragment identifier</a> and is a standard part of URLs.
       </p>
       <p>
@@ -86,8 +86,8 @@
     <section class="card prose">
       <h2>Notes don't stick around</h2>
       <p>Every note has an expiry you choose when you create it: read once (deleted the moment
-        it's opened), or 1 hour / 1 day / 7 days (deleted automatically after that time,
-        whether or not it was read). Notes are stored in Redis with a TTL matching the expiry,
+        it's opened, or after 7 days if it never is), or 1 hour / 1 day / 7 days (deleted
+        automatically after that time, whether or not it was read). Notes are stored in Redis with a TTL matching the expiry,
         so nothing lingers past its own expiration and nothing is ever written to disk in
         plaintext.
       </p>

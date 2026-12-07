@@ -1,6 +1,7 @@
 (() => {
   const $ = (id) => document.getElementById(id);
 
+  const MAX_NOTE_BYTES = 150_000; // must match server.js
   const MAX_IMAGE_BYTES = 8 * 1024 * 1024; // must match server.js
   const IMAGE_MAX_DIMENSION = 2000;
   const IMAGE_JPEG_QUALITY = 0.85;
@@ -17,7 +18,8 @@
     try {
       bitmap = await createImageBitmap(file);
       const scale = Math.min(1, IMAGE_MAX_DIMENSION / Math.max(bitmap.width, bitmap.height));
-      if (scale >= 1) return file;
+      // Re-encoded at full size only when it's too large to send as it is.
+      if (scale >= 1 && file.size <= MAX_IMAGE_BYTES) return file;
 
       const canvas = document.createElement('canvas');
       canvas.width = Math.round(bitmap.width * scale);
@@ -65,6 +67,16 @@
     });
   }
 
+  // Offline, fetch() rejects with browser-specific wording ("Failed to
+  // fetch", "Load failed").
+  async function request(url, init) {
+    try {
+      return await fetch(url, init);
+    } catch {
+      throw new Error('Could not reach the server. Check your connection and try again.');
+    }
+  }
+
   const composeSection = $('compose');
   const resultSection = $('result');
   const revealSection = $('reveal');
@@ -95,6 +107,11 @@
     const removeImageBtn = $('remove-image-btn');
     const createBtnLabel = $('create-btn-label');
     const createBtnSpinner = $('create-btn-spinner');
+    const linkInput = $('result-link');
+    const copyBtn = $('copy-btn');
+    const newBtn = $('new-note-btn');
+    let previewUrl = null;
+    let copiedTimer;
 
     function setPasswordProtectionEnabled(enabled) {
       passwordToggle.setAttribute('aria-pressed', String(enabled));
@@ -102,6 +119,7 @@
       passwordField.hidden = !enabled;
       if (!enabled) {
         passwordInput.value = '';
+        setPasswordVisible(passwordInput, passwordVisibilityBtn, false);
       } else {
         passwordInput.focus();
       }
@@ -112,46 +130,53 @@
     });
 
     passwordVisibilityBtn.addEventListener('click', () => {
-      togglePasswordVisibility(passwordInput, passwordVisibilityBtn);
+      setPasswordVisible(passwordInput, passwordVisibilityBtn, passwordInput.type === 'password');
     });
+
+    submitOnEnter(passwordInput, createBtn);
 
     imageInput.addEventListener('change', () => {
       errorEl.hidden = true;
       const file = imageInput.files[0];
-      if (!file) {
-        resetImagePicker();
-        return;
-      }
-      if (!file.type.startsWith('image/')) {
+      if (file && !file.type.startsWith('image/')) {
         showError(errorEl, 'That file is not an image.');
         resetImagePicker();
         return;
       }
-      if (file.size > MAX_IMAGE_BYTES) {
-        showError(errorEl, `Image is too large (max ${Math.floor(MAX_IMAGE_BYTES / 1024 / 1024)}MB).`);
-        resetImagePicker();
-        return;
-      }
-      imagePreview.src = URL.createObjectURL(file);
-      imagePreviewWrap.hidden = false;
+      // The size limit is checked on sending, after downscaling, which
+      // brings most photos well under it.
+      setPreview(file);
     });
 
     removeImageBtn.addEventListener('click', () => resetImagePicker());
 
+    function setPreview(file) {
+      if (previewUrl) URL.revokeObjectURL(previewUrl);
+      previewUrl = file ? URL.createObjectURL(file) : null;
+      if (previewUrl) imagePreview.src = previewUrl;
+      else imagePreview.removeAttribute('src');
+      imagePreviewWrap.hidden = !file;
+    }
+
     function resetImagePicker() {
       imageInput.value = '';
-      if (imagePreview.src) URL.revokeObjectURL(imagePreview.src);
-      imagePreview.src = '';
-      imagePreviewWrap.hidden = true;
+      setPreview(null);
     }
 
     createBtn.addEventListener('click', async () => {
       const text = input.value;
       const imageFile = imageInput.files[0];
+      // Read once: changing it mid-upload mustn't give the image a different
+      // expiry from its note.
+      const ttlValue = ttl.value;
       errorEl.hidden = true;
 
       if (!text.trim() && !imageFile) {
         showError(errorEl, 'Write something or attach an image first.');
+        return;
+      }
+      if (new TextEncoder().encode(text).length > MAX_NOTE_BYTES) {
+        showError(errorEl, `This note is too long (max ${MAX_NOTE_BYTES / 1000} KB).`);
         return;
       }
 
@@ -159,15 +184,25 @@
       const password = passwordInput.value;
 
       if (usePassword && !password) {
-        showError(errorEl, 'Enter a password, or uncheck password protection.');
+        showError(errorEl, 'Enter a password, or turn password protection off.');
         return;
       }
 
       createBtn.disabled = true;
       createBtnSpinner.hidden = false;
-      createBtnLabel.textContent = 'Encrypting…';
 
       try {
+        let imageBytes;
+        if (imageFile) {
+          createBtnLabel.textContent = 'Preparing image…';
+          const uploadFile = await maybeDownscaleImage(imageFile);
+          if (uploadFile.size > MAX_IMAGE_BYTES) {
+            throw new Error(`Image is too large (max ${MAX_IMAGE_BYTES / 1024 / 1024}MB).`);
+          }
+          imageBytes = await uploadFile.arrayBuffer();
+        }
+
+        createBtnLabel.textContent = 'Encrypting…';
         const {
           ciphertextB64,
           ivB64,
@@ -177,14 +212,12 @@
         } = await SendNoteCrypto.encrypt(text, usePassword ? password : undefined);
 
         let imageMeta;
-        if (imageFile) {
-          const uploadFile = await maybeDownscaleImage(imageFile);
-          const bytes = await uploadFile.arrayBuffer();
-          const { ciphertext: imageCiphertext, ivB64: imageIvB64 } = await SendNoteCrypto.encryptBytes(bytes, key);
+        if (imageBytes) {
+          const { ciphertext: imageCiphertext, ivB64: imageIvB64 } = await SendNoteCrypto.encryptBytes(imageBytes, key);
 
           createBtnLabel.textContent = 'Uploading image… 0%';
           const { pathname } = await uploadWithProgress(
-            `/api/images?burn=${ttl.value === 'burn' ? '1' : '0'}`,
+            `/api/images?burn=${ttlValue === 'burn' ? '1' : '0'}`,
             imageCiphertext,
             (fraction) => {
               createBtnLabel.textContent = `Uploading image… ${Math.round(fraction * 100)}%`;
@@ -193,15 +226,15 @@
           imageMeta = { pathname, iv: imageIvB64 };
         }
 
-        createBtnLabel.textContent = 'Encrypting…';
+        createBtnLabel.textContent = 'Creating link…';
 
-        const res = await fetch('/api/notes', {
+        const res = await request('/api/notes', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             ciphertext: ciphertextB64,
             iv: ivB64,
-            ttl: ttl.value,
+            ttl: ttlValue,
             ...(passwordMeta ? { password: passwordMeta } : {}),
             ...(imageMeta ? { image: imageMeta } : {}),
           }),
@@ -222,7 +255,8 @@
         setPasswordProtectionEnabled(false);
         resetImagePicker();
         composeSection.hidden = true;
-        showResult(link, ttl.value, Boolean(passwordMeta));
+        showResult(link, ttlValue, Boolean(passwordMeta));
+        copyBtn.focus();
       } catch (err) {
         showError(errorEl, err.message || 'Something went wrong.');
       } finally {
@@ -231,36 +265,41 @@
         createBtnLabel.textContent = 'Encrypt & create link';
       }
     });
-  }
-
-  function showResult(link, ttlValue, passwordProtected) {
-    resultSection.hidden = false;
-
-    const linkInput = $('result-link');
-    const copyBtn = $('copy-btn');
-    const noteEl = $('result-note');
-    const newBtn = $('new-note-btn');
-
-    linkInput.value = link;
-    const expiryText =
-      ttlValue === 'burn'
-        ? 'This link works exactly once, then the note is deleted.'
-        : `This link works until it expires (${ttlLabel(ttlValue)}).`;
-    noteEl.textContent = passwordProtected
-      ? `${expiryText} You'll need to share the password separately.`
-      : expiryText;
 
     copyBtn.addEventListener('click', async () => {
-      await navigator.clipboard.writeText(link);
+      try {
+        await navigator.clipboard.writeText(linkInput.value);
+      } catch {
+        // No clipboard access (plain http, denied permission): select the
+        // link so it can be copied by hand.
+        linkInput.focus();
+        linkInput.select();
+        return;
+      }
       copyBtn.textContent = 'Copied';
-      setTimeout(() => (copyBtn.textContent = 'Copy'), 1500);
+      clearTimeout(copiedTimer);
+      copiedTimer = setTimeout(() => (copyBtn.textContent = 'Copy'), 1500);
     });
 
     newBtn.addEventListener('click', () => {
       resultSection.hidden = true;
+      linkInput.value = '';
       composeSection.hidden = false;
-      $('note-input').hidden = false;
+      input.hidden = false;
+      input.focus();
     });
+  }
+
+  function showResult(link, ttlValue, passwordProtected) {
+    resultSection.hidden = false;
+    $('result-link').value = link;
+    const expiryText =
+      ttlValue === 'burn'
+        ? 'This link works exactly once, then the note is deleted. Unopened, it expires after 7 days.'
+        : `This link works until it expires (${ttlLabel(ttlValue)}).`;
+    $('result-note').textContent = passwordProtected
+      ? `${expiryText} You'll need to share the password separately.`
+      : expiryText;
   }
 
   function ttlLabel(v) {
@@ -271,6 +310,7 @@
     revealSection.hidden = false;
 
     const keyFragment = location.hash.slice(1);
+    const noteKey = SendNoteCrypto.keyFromFragment(keyFragment);
     const hasPassword = new URLSearchParams(location.search).get('p') === '1';
     const gate = $('reveal-gate');
     const content = $('reveal-content');
@@ -286,9 +326,17 @@
     const passwordInput = $('reveal-password');
     const passwordHint = $('reveal-password-hint');
     const passwordVisibilityBtn = $('reveal-password-visibility-btn');
+    // A timed note survives being fetched, so after a wrong password a retry
+    // only has to decrypt again.
+    let note;
 
-    if (!hasPassword && !keyFragment) {
-      showError(errorEl, 'This link is missing its decryption key and cannot be opened.');
+    if (!hasPassword && !noteKey) {
+      showError(
+        errorEl,
+        keyFragment
+          ? 'This link is incomplete or damaged, so it cannot be opened. Ask the sender for the full link.'
+          : 'This link is missing its decryption key and cannot be opened.'
+      );
       gate.hidden = true;
       return;
     }
@@ -297,8 +345,9 @@
       passwordField.hidden = false;
       passwordHint.hidden = false;
       passwordVisibilityBtn.addEventListener('click', () => {
-        togglePasswordVisibility(passwordInput, passwordVisibilityBtn);
+        setPasswordVisible(passwordInput, passwordVisibilityBtn, passwordInput.type === 'password');
       });
+      submitOnEnter(passwordInput, revealBtn);
     }
 
     revealBtn.addEventListener('click', async () => {
@@ -308,32 +357,39 @@
         return;
       }
 
+      errorEl.hidden = true;
       revealBtn.disabled = true;
       revealBtnLabel.textContent = 'Loading…';
       revealBtnSpinner.hidden = false;
 
-      let note;
       try {
-        const res = await fetch(`/api/notes/${encodeURIComponent(id)}`);
-        if (!res.ok) {
-          throw new Error(
-            res.status === 404
-              ? 'This note is gone — already read, expired, or the link is wrong.'
-              : 'Failed to load note.'
-          );
+        if (!note) {
+          const res = await request(`/api/notes/${encodeURIComponent(id)}`);
+          if (res.status === 404) {
+            showError(errorEl, 'This note is gone — already read, expired, or the link is wrong.');
+            gate.hidden = true;
+            return;
+          }
+          const body = await res.json().catch(() => ({}));
+          if (!res.ok) throw new Error(body.error || 'Failed to load note.');
+          note = body;
         }
-        note = await res.json();
+        await reveal(password);
       } catch (err) {
+        // Nothing was fetched (offline, rate-limited), so the gate stays up
+        // for another try.
         showError(errorEl, err.message || 'Failed to load note.');
-        gate.hidden = true;
+      } finally {
         revealBtn.disabled = false;
         revealBtnLabel.textContent = 'View note';
         revealBtnSpinner.hidden = true;
-        return;
       }
+    });
 
+    async function reveal(password) {
+      let plaintext, key;
       try {
-        const { plaintext, key } = note.password
+        ({ plaintext, key } = note.password
           ? await SendNoteCrypto.decryptWithPassword(
               note.ciphertext,
               note.iv,
@@ -341,57 +397,70 @@
               note.password.salt,
               note.password.iterations
             )
-          : await SendNoteCrypto.decrypt(note.ciphertext, note.iv, keyFragment);
-
-        gate.hidden = true;
-        content.hidden = false;
-        revealedText.textContent = plaintext;
-        revealedText.hidden = !plaintext;
-        statusEl.textContent = note.burnAfterRead
-          ? 'This note has been destroyed. It cannot be viewed again.'
-          : 'This note will still expire on its own.';
-
-        // Strip the key from the address bar so it can't linger in history/screenshots.
-        history.replaceState(null, '', location.pathname);
-
-        // The note text is already revealed at this point, so a failure here
-        // (unlike above) shouldn't re-trigger the gate or an "incorrect
-        // password" message — just report the image separately.
-        if (note.image) {
-          revealedImageLoading.hidden = false;
-          try {
-            const imgRes = await fetch(`/api/images?p=${encodeURIComponent(note.image.pathname)}`);
-            if (!imgRes.ok) throw new Error();
-            const encryptedBytes = await imgRes.arrayBuffer();
-            const decryptedBytes = await SendNoteCrypto.decryptBytes(encryptedBytes, note.image.iv, key);
-            revealedImage.src = URL.createObjectURL(new Blob([decryptedBytes]));
-            revealedImage.hidden = false;
-          } catch {
-            showError(errorEl, 'Failed to load the attached image.');
-          } finally {
-            revealedImageLoading.hidden = true;
-          }
+          : await SendNoteCrypto.decrypt(note.ciphertext, note.iv, noteKey));
+      } catch {
+        if (note.password && !note.burnAfterRead) {
+          showError(errorEl, 'Incorrect password.');
+          passwordInput.focus();
+          passwordInput.select();
+          return;
         }
-      } catch (err) {
         showError(
           errorEl,
           note.password
-            ? 'Incorrect password.'
-            : err.message || 'Failed to decrypt this note — the link may be broken.'
+            ? 'Incorrect password. This note could only be opened once, so it is gone now.'
+            : 'Failed to decrypt this note — the link may be broken.'
         );
         gate.hidden = true;
-      } finally {
-        revealBtn.disabled = false;
-        revealBtnLabel.textContent = 'View note';
-        revealBtnSpinner.hidden = true;
+        return;
       }
-    });
+
+      revealedText.textContent = plaintext;
+      revealedText.hidden = !plaintext;
+      statusEl.textContent = note.burnAfterRead
+        ? 'This note has been destroyed. It cannot be viewed again.'
+        : 'This note will still expire on its own.';
+      gate.hidden = true;
+      content.hidden = false;
+      content.focus();
+
+      // Strip the key from the address bar so it can't linger in history/screenshots.
+      history.replaceState(null, '', location.pathname);
+
+      // The note text is already revealed at this point, so a failure here
+      // (unlike above) shouldn't re-trigger the gate or an "incorrect
+      // password" message — just report the image separately.
+      if (note.image) {
+        revealedImageLoading.hidden = false;
+        try {
+          const imgRes = await fetch(`/api/images?p=${encodeURIComponent(note.image.pathname)}`);
+          if (!imgRes.ok) throw new Error();
+          const encryptedBytes = await imgRes.arrayBuffer();
+          const decryptedBytes = await SendNoteCrypto.decryptBytes(encryptedBytes, note.image.iv, key);
+          revealedImage.src = URL.createObjectURL(new Blob([decryptedBytes]));
+          revealedImage.hidden = false;
+        } catch {
+          showError(errorEl, 'Failed to load the attached image.');
+        } finally {
+          revealedImageLoading.hidden = true;
+        }
+      }
+    }
   }
 
-  function togglePasswordVisibility(input, button) {
-    const isHidden = input.type === 'password';
-    input.type = isHidden ? 'text' : 'password';
-    button.textContent = isHidden ? 'Hide' : 'Show';
+  function setPasswordVisible(input, button, visible) {
+    input.type = visible ? 'text' : 'password';
+    button.textContent = visible ? 'Hide' : 'Show';
+  }
+
+  // These fields aren't in a <form>, so Enter doesn't submit them by itself.
+  function submitOnEnter(field, button) {
+    field.addEventListener('keydown', (event) => {
+      if (event.key === 'Enter' && !event.isComposing) {
+        event.preventDefault();
+        button.click();
+      }
+    });
   }
 
   function showError(el, message) {

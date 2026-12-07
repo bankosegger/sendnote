@@ -91,6 +91,15 @@ const SendNoteCrypto = (() => {
     };
   }
 
+  // A generated key is 32 bytes, so 43 base64url characters. Anything after
+  // that is debris picked up with the link (a trailing "." or ")"); fewer
+  // means the link was cut off. Checking this before fetching matters: a
+  // read-once note is gone as soon as it's fetched.
+  function keyFromFragment(fragment) {
+    const match = /^[A-Za-z0-9_-]{43}/.exec(fragment);
+    return match ? match[0] : null;
+  }
+
   async function decrypt(ciphertextB64, ivB64, keyFragment) {
     const rawKey = b64urlToBuf(keyFragment);
     const key = await crypto.subtle.importKey('raw', rawKey, { name: 'AES-GCM' }, false, ['decrypt']);
@@ -122,7 +131,7 @@ const SendNoteCrypto = (() => {
     return crypto.subtle.decrypt({ name: 'AES-GCM', iv }, key, ciphertext);
   }
 
-  return { encrypt, decrypt, decryptWithPassword, encryptBytes, decryptBytes };
+  return { encrypt, keyFromFragment, decrypt, decryptWithPassword, encryptBytes, decryptBytes };
 })();
 
 // Lets the CLI (bin/sendnote.js) reuse these exact helpers under Node, which
