@@ -33,7 +33,9 @@ const SendNoteCrypto = (() => {
     return bytes.buffer;
   }
 
-  const PBKDF2_ITERATIONS = 250_000;
+  // OWASP's current figure for PBKDF2-HMAC-SHA256. Each note records the
+  // count it was made with, so notes made with an older one still open.
+  const PBKDF2_ITERATIONS = 600_000;
 
   async function deriveKeyFromPassword(password, salt, iterations, usages) {
     const keyMaterial = await crypto.subtle.importKey(
