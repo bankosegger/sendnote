@@ -68,6 +68,24 @@ app.use(
   })
 );
 
+// Sites that may create notes from their visitors' browsers: the shell on the
+// homepage, and its dev server. Only this exact path, so no other site can
+// read notes. Ahead of the JSON parser, so that its errors can be read there too.
+const SHELL_ORIGINS = ['https://bankosegger.me', 'http://localhost:4321'];
+
+app.all('/api/notes', (req, res, next) => {
+  const origin = req.get('Origin');
+  res.vary('Origin');
+  if (!SHELL_ORIGINS.includes(origin)) return next();
+  res.set({
+    'Access-Control-Allow-Origin': origin,
+    'Access-Control-Allow-Headers': 'Content-Type',
+    'Access-Control-Max-Age': '86400',
+  });
+  if (req.method === 'OPTIONS') return res.status(204).end();
+  next();
+});
+
 app.use(express.json({ limit: '1mb' }));
 
 // The app page, with this server's origin filled in where link previews need

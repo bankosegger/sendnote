@@ -388,6 +388,25 @@ test('security regression suite (requires Docker)', { timeout: 180_000 }, async 
       );
     });
 
+    await t.test('of other sites, only the homepage can create notes, and none can read them', async () => {
+      const allowedOrigin = async (pathname, method, origin, body) => {
+        const headers = headersFor('203.0.113.90', { origin, 'content-type': 'application/json' });
+        const response = await fetch(app.base + pathname, { method, headers, body });
+        return response.headers.get('access-control-allow-origin');
+      };
+      const homepage = 'https://bankosegger.me';
+      const note = JSON.stringify({ ciphertext: 'QUJDRA==', iv: IV });
+      assert.equal(await allowedOrigin('/api/notes', 'OPTIONS', homepage), homepage);
+      assert.equal(await allowedOrigin('/api/notes', 'POST', homepage, note), homepage);
+      assert.equal(await allowedOrigin('/api/notes', 'POST', homepage, '{'), homepage);
+      assert.equal(await allowedOrigin('/api/notes', 'OPTIONS', 'https://example.com'), null);
+
+      const { id } = await (await postNote(app, { ttl: '1h' }, '203.0.113.91')).json();
+      assert.equal(await allowedOrigin(`/api/notes/${id}`, 'OPTIONS', homepage), null);
+      assert.equal(await allowedOrigin(`/api/notes/${id}`, 'GET', homepage), null);
+      assert.equal(await allowedOrigin('/api/images', 'OPTIONS', homepage), null);
+    });
+
     await t.test('malformed URLs return 400 without filling the application log', async () => {
       app.clearLogs();
       assert.equal((await rawGet(app, '/n/%FF')).status, 400);
