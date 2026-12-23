@@ -5,6 +5,7 @@
 // web app in both directions.
 
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
 const { parseArgs } = require('util');
 const SendNoteCrypto = require('../public/crypto.js');
@@ -30,7 +31,7 @@ Usage:
 
 Send options:
   -t, --ttl <ttl>        burn (default, one read), 1h, 1d or 7d
-  -p, --password         Protect with a password instead of a key in the link
+  -p, --password         Also require a password (min ${SendNoteCrypto.MIN_PASSWORD_LENGTH} characters) to open it
   -i, --image <file>     Attach a JPEG, PNG, WebP or GIF image (max ${MAX_IMAGE_BYTES / 1024 / 1024}MB),
                          minus its metadata (EXIF, location and the like)
   -s, --server <url>     Server to use (default: $SENDNOTE_URL or ${DEFAULT_SERVER})
@@ -106,7 +107,7 @@ async function send(textArgs, opts) {
 
   // Ask for the password before reading the note from stdin: once a TTY
   // has been read to EOF it can't be used for the prompt any more.
-  const password = opts.password ? await getPassword('Password: ', true) : undefined;
+  const password = opts.password ? await getPassword({ isNew: true }) : undefined;
 
   const text = textArgs.length > 0 ? textArgs.join(' ') : await readStdin(Boolean(imageBytes));
   if (!text.trim() && !imageBytes) {
@@ -145,10 +146,8 @@ async function send(textArgs, opts) {
     }),
   });
 
-  const link = passwordMeta ? `${server}/n/${id}?p=1` : `${server}/n/${id}#${keyFragment}`;
-
   // Only the link goes to stdout, so `sendnote ... | pbcopy` works as expected.
-  process.stdout.write(`${link}\n`);
+  process.stdout.write(`${server}/n/${id}#${keyFragment}\n`);
   const expiryText =
     opts.ttl === 'burn'
       ? 'This link works exactly once, then the note is deleted. Unopened, it expires after 7 days.'
@@ -168,20 +167,18 @@ async function read(args, opts) {
   const match = url.pathname.match(/^\/n\/([A-Za-z0-9_-]+)$/);
   if (!match) throw new CliError('That is not a valid sendnote link.');
   const id = match[1];
-  const keyFragment = url.hash.slice(1);
-  const noteKey = SendNoteCrypto.keyFromFragment(keyFragment);
-  const hasPassword = url.searchParams.get('p') === '1';
+  const link = SendNoteCrypto.parseLink(url);
 
-  if (!hasPassword && !noteKey) {
+  if (!link) {
     throw new CliError(
-      keyFragment
+      url.hash
         ? 'This link is incomplete or damaged, so it cannot be opened. Ask the sender for the full link.'
         : 'This link is missing its decryption key and cannot be opened.'
     );
   }
 
   // Prompt before fetching: for a burn note the fetch itself destroys it.
-  const password = hasPassword ? await getPassword('Password: ', false) : undefined;
+  const password = link.needsPassword ? await getPassword({ isNew: false }) : '';
 
   let note;
   try {
@@ -198,10 +195,11 @@ async function read(args, opts) {
           note.ciphertext,
           note.iv,
           password,
+          link.key,
           note.password.salt,
           note.password.iterations
         )
-      : await SendNoteCrypto.decrypt(note.ciphertext, note.iv, noteKey));
+      : await SendNoteCrypto.decrypt(note.ciphertext, note.iv, link.key));
   } catch {
     if (!note.password) throw new CliError('Failed to decrypt this note — the link may be broken.');
     throw new CliError(
@@ -212,8 +210,9 @@ async function read(args, opts) {
   }
 
   if (plaintext) {
-    process.stdout.write(plaintext);
-    if (process.stdout.isTTY && !plaintext.endsWith('\n')) process.stdout.write('\n');
+    const { isTTY } = process.stdout;
+    process.stdout.write(isTTY ? printable(plaintext) : plaintext);
+    if (isTTY && !plaintext.endsWith('\n')) process.stdout.write('\n');
   }
 
   // A burn-mode image is deleted as soon as it's served, so always save it
@@ -224,9 +223,7 @@ async function read(args, opts) {
     const bytes = Buffer.from(
       await SendNoteCrypto.decryptBytes(await res.arrayBuffer(), note.image.iv, key)
     );
-    const outPath = opts.output || freeFilename(`sendnote-${id}`, sniffImageExtension(bytes));
-    fs.writeFileSync(outPath, bytes);
-    status(`Image saved to ${path.resolve(outPath)}`);
+    saveImage(bytes, `sendnote-${id}`, opts.output);
   }
 
   status(
@@ -268,14 +265,17 @@ async function request(base, pathAndQuery, init) {
   return body;
 }
 
-async function getPassword(prompt, confirm) {
-  if (process.env.SENDNOTE_PASSWORD) return process.env.SENDNOTE_PASSWORD;
-  if (!process.stdin.isTTY) {
+async function getPassword({ isNew }) {
+  const fromEnv = process.env.SENDNOTE_PASSWORD;
+  if (!fromEnv && !process.stdin.isTTY) {
     throw new CliError('stdin is not a terminal, so the password cannot be prompted for. Set SENDNOTE_PASSWORD.');
   }
-  const password = await promptHidden(prompt);
+  const password = fromEnv || (await promptHidden('Password: '));
   if (!password) throw new CliError('Password cannot be empty.');
-  if (confirm && (await promptHidden('Confirm password: ')) !== password) {
+  if (isNew && password.length < SendNoteCrypto.MIN_PASSWORD_LENGTH) {
+    throw new CliError(`Password is too short (min ${SendNoteCrypto.MIN_PASSWORD_LENGTH} characters).`);
+  }
+  if (isNew && !fromEnv && (await promptHidden('Confirm password: ')) !== password) {
     throw new CliError('Passwords do not match.');
   }
   return password;
@@ -339,16 +339,41 @@ function sniffImageExtension(b) {
   return 'bin';
 }
 
-// The image may already be deleted server-side by now (burn mode), so a
-// name collision must not fail the write — pick the next free name instead.
+// The image may already be deleted server-side by now (burn mode), so a path
+// that can't be written must not lose it: fall back to the default name here,
+// then to the temp dir, which other users can read (hence mode 0600).
+function saveImage(bytes, defaultName, requestedPath) {
+  const ext = sniffImageExtension(bytes);
+  const candidates = [
+    requestedPath,
+    freeFilename(defaultName, ext),
+    freeFilename(path.join(os.tmpdir(), defaultName), ext),
+  ].filter(Boolean);
+  for (const file of candidates) {
+    try {
+      fs.writeFileSync(file, bytes, { mode: 0o600 });
+      return status(`Image saved to ${path.resolve(file)}`);
+    } catch (err) {
+      status(`Could not save the image: ${err.message}`);
+      process.exitCode = 1;
+    }
+  }
+}
+
 function freeFilename(base, ext) {
   let candidate = `${base}.${ext}`;
   for (let n = 1; fs.existsSync(candidate); n++) candidate = `${base}-${n}.${ext}`;
   return candidate;
 }
 
+// Notes and server errors come from other people, and terminals act on control
+// characters: they can hide text, retitle the window or fill the clipboard.
+function printable(text) {
+  return text.replace(/(?![\n\t]|\r\n)\p{Cc}/gu, (char) => `\\x${char.charCodeAt(0).toString(16).padStart(2, '0')}`);
+}
+
 function status(message) {
-  process.stderr.write(`${message}\n`);
+  process.stderr.write(`${printable(message)}\n`);
 }
 
 main(process.argv.slice(2)).catch((err) => {

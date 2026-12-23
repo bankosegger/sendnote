@@ -2,7 +2,13 @@ const fs = require('fs/promises');
 const path = require('path');
 const { createClient } = require('redis');
 
-const redis = createClient({ url: process.env.REDIS_URL || 'redis://localhost:6379' });
+// Without the offline queue, commands fail while Redis is unreachable. Queued,
+// the GETDEL for a read-once note would still run once it's back, deleting the
+// note for a reader who gave up long ago.
+const redis = createClient({
+  url: process.env.REDIS_URL || 'redis://localhost:6379',
+  disableOfflineQueue: true,
+});
 redis.on('error', (err) => console.error('redis error', err));
 
 // Images are ciphertext just like note text, but kept as plain files instead
@@ -36,11 +42,14 @@ async function readImage(pathname) {
   }
 }
 
+// True only for the call that actually deleted it.
 async function deleteImage(pathname) {
   try {
     await fs.unlink(imageFile(pathname));
+    return true;
   } catch (err) {
-    if (err.code !== 'ENOENT') throw err;
+    if (err.code === 'ENOENT') return false;
+    throw err;
   }
 }
 
@@ -51,6 +60,7 @@ async function deleteImage(pathname) {
 // viewed still doesn't leak storage forever.
 const IMAGE_CLEANUP_KEY = 'image-cleanup:pending';
 const IMAGE_SIZE_PREFIX = 'image-size:';
+const IMAGE_UNCLAIMED_PREFIX = 'image-unclaimed:';
 const IMAGE_RESERVED_BYTES_KEY = 'image-storage:reserved-bytes';
 // How long an image may wait for a note to claim it after upload, or for its
 // reader to download it once its read-once note is burned.
@@ -58,7 +68,7 @@ const IMAGE_GRACE_SECONDS = 3600;
 const configuredMaxReservedImageBytes = Number(process.env.MAX_RESERVED_IMAGE_BYTES);
 const MAX_RESERVED_IMAGE_BYTES = Number.isFinite(configuredMaxReservedImageBytes) && configuredMaxReservedImageBytes > 0
   ? Math.floor(configuredMaxReservedImageBytes)
-  : 256 * 1024 * 1024;
+  : 1024 * 1024 * 1024;
 
 const nowSeconds = () => Math.floor(Date.now() / 1000);
 
@@ -73,6 +83,7 @@ if reserved + tonumber(ARGV[1]) > tonumber(ARGV[2]) then return 0 end
 redis.call('INCRBY', KEYS[1], ARGV[1])
 redis.call('SET', KEYS[2], ARGV[1])
 redis.call('ZADD', KEYS[3], ARGV[3], ARGV[4])
+redis.call('SET', KEYS[4], '1', 'EX', ARGV[5])
 return 1`;
 
 const RELEASE_IMAGE_SCRIPT = `#!lua flags=allow-oom
@@ -87,8 +98,19 @@ async function reserveImage(pathname, bytes) {
   if (!Number.isInteger(bytes) || bytes <= 0 || bytes > MAX_RESERVED_IMAGE_BYTES) return false;
 
   const reserved = await redis.eval(RESERVE_IMAGE_SCRIPT, {
-    keys: [IMAGE_RESERVED_BYTES_KEY, IMAGE_SIZE_PREFIX + pathname, IMAGE_CLEANUP_KEY],
-    arguments: [String(bytes), String(MAX_RESERVED_IMAGE_BYTES), String(nowSeconds() + IMAGE_GRACE_SECONDS), pathname],
+    keys: [
+      IMAGE_RESERVED_BYTES_KEY,
+      IMAGE_SIZE_PREFIX + pathname,
+      IMAGE_CLEANUP_KEY,
+      IMAGE_UNCLAIMED_PREFIX + pathname,
+    ],
+    arguments: [
+      String(bytes),
+      String(MAX_RESERVED_IMAGE_BYTES),
+      String(nowSeconds() + IMAGE_GRACE_SECONDS),
+      pathname,
+      String(IMAGE_GRACE_SECONDS),
+    ],
   });
   return reserved === 1;
 }
@@ -110,7 +132,12 @@ async function dueImageCleanups(limit = 100) {
   return redis.zRange(IMAGE_CLEANUP_KEY, 0, nowSeconds(), { BY: 'SCORE', LIMIT: { offset: 0, count: limit } });
 }
 
+// False if the image isn't there to claim. It belongs to the first note that
+// names it: whoever reads that note learns its pathname too, and could
+// otherwise change when it's deleted by naming it in a note of their own.
 async function createNote(id, { ciphertext, iv, password, image }, mode) {
+  if (image && !(await redis.del(IMAGE_UNCLAIMED_PREFIX + image.pathname))) return false;
+
   const key = mode === 'burn' ? burnKey(id) : ttlKey(id);
   const payload = { ciphertext, iv };
   if (password) payload.password = password;
@@ -121,6 +148,7 @@ async function createNote(id, { ciphertext, iv, password, image }, mode) {
   // out, in case no note ever claimed it (reserveImage); now it lives as long
   // as its note.
   if (image) await rescheduleImageCleanup(image.pathname, TTL_SECONDS[mode]);
+  return true;
 }
 
 // Burn-after-read notes are looked up with an atomic GETDEL so two
@@ -146,6 +174,17 @@ async function consumeNote(id) {
   if (timed) return { ...JSON.parse(timed), burnAfterRead: false };
 
   return null;
+}
+
+// Redis's files on disk keep the ciphertext of notes that were read or have
+// expired until it writes them anew, which it does on its own only once the
+// append-only file passes 64 MB, and for the snapshot only after some later
+// change. Without the append-only file there's nothing to do: a rewrite would
+// create one, putting notes on disk that weren't there before.
+async function purgeDeletedFromDisk() {
+  if (!/^aof_enabled:1/m.test(await redis.info('persistence'))) return;
+  await redis.bgRewriteAof();
+  await redis.bgSave({ SCHEDULE: true });
 }
 
 // Aggregate counters for the admin page: one hash of totals per UTC day,
@@ -206,6 +245,7 @@ module.exports = {
   connect,
   createNote,
   consumeNote,
+  purgeDeletedFromDisk,
   recordStats,
   dailyStats,
   currentStats,

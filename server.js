@@ -5,13 +5,15 @@ const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const helmet = require('helmet');
-const rateLimit = require('express-rate-limit');
+const { rateLimit, ipKeyGenerator } = require('express-rate-limit');
+const { ClientOfflineError } = require('redis');
 const store = require('./store');
-const { renderAdminPage } = require('./admin');
+const { renderAdminPage, assetUrl } = require('./admin');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
 const IMAGE_CLEANUP_INTERVAL_MS = 5 * 60 * 1000;
+const DISK_PURGE_INTERVAL_MS = 60 * 60 * 1000;
 
 // Both caps are on plaintext, which the clients check before uploading
 // anything; AES-GCM adds a 16-byte tag to each ciphertext.
@@ -71,8 +73,12 @@ app.use(express.json({ limit: '1mb' }));
 // The app page, with this server's origin filled in where link previews need
 // an absolute URL. Registered ahead of express.static, which would serve the
 // raw file for / and /index.html. /n/:id is the same page; the client routes
-// on the path.
-const indexHtml = readSource('public/index.html');
+// on the path. Its scripts get versioned URLs, or a cache could pair files
+// from two deploys, or keep serving one without a security fix.
+const indexHtml = readSource('public/index.html').replace(
+  /(?<=(?:src|href)=")\/([\w-]+\.(?:js|css))/g,
+  (_, file) => assetUrl(file)
+);
 app.get(['/', '/index.html', '/n/:id'], (req, res) => {
   res
     .set('Cache-Control', 'no-store')
@@ -100,9 +106,39 @@ function onRateLimited(req, res, next, options) {
   res.status(options.statusCode).send(options.message);
 }
 
+// NaN would switch a limit off, since no count ever exceeds it.
+function numberEnv(name, fallback) {
+  const value = Number(process.env[name] || fallback);
+  if (value >= 0) return value;
+  console.error(`${name} is not a valid number, using ${fallback}`);
+  return fallback;
+}
+
+// Caps the bytes one address can store per day. The request limits alone would
+// let it fill the whole image store in under two hours. Kept in memory, like
+// their counts, so no address ends up on disk.
+function dailyQuota(maxBytes) {
+  const usedBytes = new Map();
+  setInterval(() => usedBytes.clear(), 24 * 60 * 60 * 1000).unref();
+  return (req, bytes) => {
+    const key = ipKeyGenerator(req.ip);
+    const total = (usedBytes.get(key) || 0) + bytes;
+    if (total > maxBytes) {
+      tally('rateLimited');
+      return false;
+    }
+    usedBytes.set(key, total);
+    return true;
+  };
+}
+
+const takeImageQuota = dailyQuota(numberEnv('IMAGE_BYTES_PER_IP', 50 * 1024 * 1024));
+const takeNoteQuota = dailyQuota(numberEnv('NOTE_BYTES_PER_IP', 10 * 1024 * 1024));
+const QUOTA_ERROR = { error: 'Too much stored from this address today. Try again tomorrow.' };
+
 const createLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
-  limit: Number(process.env.CREATE_RATE_LIMIT || 30),
+  limit: numberEnv('CREATE_RATE_LIMIT', 30),
   standardHeaders: true,
   legacyHeaders: false,
   message: { error: 'Too many notes created from this address. Try again later.' },
@@ -111,7 +147,7 @@ const createLimiter = rateLimit({
 
 const readLimiter = rateLimit({
   windowMs: 60 * 1000,
-  limit: Number(process.env.READ_RATE_LIMIT || 60),
+  limit: numberEnv('READ_RATE_LIMIT', 60),
   standardHeaders: true,
   legacyHeaders: false,
   message: { error: 'Too many requests. Slow down.' },
@@ -120,7 +156,7 @@ const readLimiter = rateLimit({
 
 const imageLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
-  limit: Number(process.env.IMAGE_RATE_LIMIT || 20),
+  limit: numberEnv('IMAGE_RATE_LIMIT', 20),
   standardHeaders: true,
   legacyHeaders: false,
   message: { error: 'Too many images uploaded from this address. Try again later.' },
@@ -143,6 +179,9 @@ app.post(
       }
       if (req.body.length > MAX_IMAGE_BYTES + GCM_TAG_BYTES) {
         return res.status(400).json({ error: 'image too large' });
+      }
+      if (!takeImageQuota(req, req.body.length)) {
+        return res.status(429).json(QUOTA_ERROR);
       }
 
       const burn = req.query.burn === '1';
@@ -174,18 +213,17 @@ app.get('/api/images', readLimiter, async (req, res, next) => {
       return res.status(404).json({ error: 'not found' });
     }
 
+    const burn = pathname.startsWith('burn/');
     const bytes = await store.readImage(pathname);
-    if (!bytes) {
+    // Requests racing for a burn image can all have read it by now, but only
+    // one of them gets to delete it, and only that one may serve it.
+    if (!bytes || (burn && !(await store.deleteImage(pathname)))) {
       return res.status(404).json({ error: 'not found' });
     }
 
-    if (pathname.startsWith('burn/')) {
-      try {
-        await store.deleteImage(pathname);
-        await store.releaseImage(pathname);
-      } catch (err) {
-        console.error('image cleanup failed', err);
-      }
+    if (burn) {
+      // If this fails, the cleanup sweep still frees the reserved bytes.
+      await store.releaseImage(pathname).catch((err) => console.error('image release failed:', err.message));
     }
 
     res.set('Content-Type', 'application/octet-stream').send(bytes);
@@ -265,9 +303,15 @@ app.post('/api/notes', createLimiter, async (req, res, next) => {
       imageMeta = { pathname, iv: imageIv };
     }
 
+    if (!takeNoteQuota(req, ciphertext.length)) {
+      return res.status(429).json(QUOTA_ERROR);
+    }
+
     const id = crypto.randomBytes(16).toString('base64url');
 
-    await store.createNote(id, { ciphertext, iv, password: passwordMeta, image: imageMeta }, mode);
+    if (!(await store.createNote(id, { ciphertext, iv, password: passwordMeta, image: imageMeta }, mode))) {
+      return res.status(400).json({ error: 'The attached image has expired. Try sending the note again.' });
+    }
     tally('created', `created:${mode}`, passwordMeta && 'created:password', imageMeta && 'created:image');
 
     res.json({ id });
@@ -397,15 +441,19 @@ app.get(
   }
 );
 
-// Last-resort error handler: never leak stack traces. Body parser errors
-// (malformed JSON, oversized or aborted uploads) carry a type and a 4xx
-// status and are the client's doing; anything else, like a Redis failure, is
-// ours and gets logged.
+// Last-resort error handler: never leak stack traces. Errors with a 4xx status
+// (malformed JSON, oversized or aborted uploads, undecodable URLs) are the
+// client's doing, and logging them would let anyone fill the disk; anything
+// else, like a Redis failure, is ours and gets logged.
 app.use((err, req, res, next) => {
-  if (err.type && err.status < 500) {
+  if (err.status < 500) {
     return res
       .status(err.status)
-      .json({ error: err.type === 'entity.too.large' ? 'request body too large' : 'malformed request body' });
+      .json({ error: err.type === 'entity.too.large' ? 'request body too large' : 'malformed request' });
+  }
+  // Already logged as a connection error (store.js).
+  if (err instanceof ClientOfflineError) {
+    return res.status(503).json({ error: 'The server is briefly unavailable. Try again in a moment.' });
   }
   // Redis at its maxmemory (compose.yaml) refuses new data until notes expire.
   if (/^OOM /.test(err.message)) {
@@ -440,6 +488,10 @@ store
     const runCleanup = () => cleanupDueImages().catch((err) => console.error('image cleanup failed', err));
     runCleanup();
     setInterval(runCleanup, IMAGE_CLEANUP_INTERVAL_MS);
+
+    const runDiskPurge = () => store.purgeDeletedFromDisk().catch((err) => console.error('disk purge failed', err));
+    runDiskPurge();
+    setInterval(runDiskPurge, DISK_PURGE_INTERVAL_MS);
 
     for (const signal of ['SIGTERM', 'SIGINT']) {
       process.on(signal, () => {

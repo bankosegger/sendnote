@@ -12,7 +12,7 @@ and as files on disk (images).
 Needs Redis 7 or newer; the quickest way is Docker:
 
 ```
-docker run -d --name sendnote-redis -p 6379:6379 redis:8-alpine
+docker run -d --name sendnote-redis -p 127.0.0.1:6379:6379 redis:8-alpine
 npm install
 npm start   # http://localhost:3000
 ```
@@ -25,10 +25,19 @@ npm start   # http://localhost:3000
 | `CREATE_RATE_LIMIT` | 30 / 15 min | Per-IP note creations |
 | `IMAGE_RATE_LIMIT` | 20 / 15 min | Per-IP image uploads |
 | `READ_RATE_LIMIT` | 60 / min | Per-IP reads |
-| `MAX_RESERVED_IMAGE_BYTES` | 256 MiB | Global image storage cap; keep below your free disk space |
+| `NOTE_BYTES_PER_IP` | 10 MiB / day | Per-IP note text, encrypted |
+| `IMAGE_BYTES_PER_IP` | 50 MiB / day | Per-IP image uploads |
+| `MAX_RESERVED_IMAGE_BYTES` | 1 GiB | Global image storage cap; keep below your free disk space |
 | `REDIS_MAXMEMORY` | `256mb` | Redis memory cap (`compose.yaml` only); when reached, new notes are turned away, none are evicted |
 | `TRUST_PROXY` | — | Set `1` behind a reverse proxy so rate limits see real IPs |
 | `ADMIN_PASSWORD` | — | Enables the `/admin/` stats page (Basic auth, any username) |
+
+## Tests
+
+Run `npm test` with Node 20 or newer and Docker running. The integration tests
+start a temporary Redis 8 container with its own disposable volume and remove
+both when they finish. Set `SENDNOTE_TEST_REDIS_IMAGE` to use a different Redis
+8 image.
 
 ## CLI
 
@@ -57,8 +66,8 @@ sendnote read "https://send.phib.fyi/n/AbC...#key" # prints note, saves image
 Server: `--server <url>` or `SENDNOTE_URL` (default: the host it was installed
 from, or `https://send.phib.fyi` from a checkout; use
 `SENDNOTE_URL=http://localhost:3000` for local dev);
-`read` uses the link's host. Password: no-echo prompt or `SENDNOTE_PASSWORD`.
-Only the link/note goes to stdout. See `sendnote --help`.
+`read` uses the link's host. Password: no-echo prompt or `SENDNOTE_PASSWORD`,
+at least 8 characters. Only the link/note goes to stdout. See `sendnote --help`.
 
 ## Deploy
 
@@ -79,6 +88,9 @@ to proxy to and terminate TLS.
        # Encrypted images are up to 8MB; nginx rejects bodies over 1MB by default.
        client_max_body_size 9m;
 
+       # The default log would record which IP opened which note.
+       access_log off;
+
        location / {
            proxy_pass http://127.0.0.1:3000;
            # Host and scheme get baked into the CLI installers.
@@ -93,9 +105,11 @@ to proxy to and terminate TLS.
 
 Update: `git pull && docker compose up -d --build`. Notes live in the `redis`
 volume, images in the `images` volume; the app sweeps images of expired notes
-every 5 minutes, so there's no cron. Rate limits are global and reliable on a
-single process; compose sets `TRUST_PROXY=1` so they key on the client IP
-nginx forwards.
+every 5 minutes and has Redis rewrite its files every hour, which clears
+deleted notes off the disk, so there's no cron. Rate limits are global and
+reliable on a single process; compose sets `TRUST_PROXY=1` so they key on the
+client IP nginx forwards. Behind a CDN, have nginx restore the visitor's IP
+first (`real_ip_header`), or everyone shares the same limits.
 
 ## Scope
 

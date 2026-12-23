@@ -199,8 +199,11 @@
       const usePassword = passwordToggle.getAttribute('aria-pressed') === 'true';
       const password = passwordInput.value;
 
-      if (usePassword && !password) {
-        showError(errorEl, 'Enter a password, or turn password protection off.');
+      if (usePassword && password.length < SendNoteCrypto.MIN_PASSWORD_LENGTH) {
+        showError(
+          errorEl,
+          `Enter a password of at least ${SendNoteCrypto.MIN_PASSWORD_LENGTH} characters, or turn password protection off.`
+        );
         return;
       }
 
@@ -262,9 +265,7 @@
         }
 
         const { id } = await res.json();
-        const link = passwordMeta
-          ? `${location.origin}/n/${id}?p=1`
-          : `${location.origin}/n/${id}#${keyFragment}`;
+        const link = `${location.origin}/n/${id}#${keyFragment}`;
 
         input.value = '';
         input.hidden = true;
@@ -325,9 +326,7 @@
   function initReveal(id) {
     revealSection.hidden = false;
 
-    const keyFragment = location.hash.slice(1);
-    const noteKey = SendNoteCrypto.keyFromFragment(keyFragment);
-    const hasPassword = new URLSearchParams(location.search).get('p') === '1';
+    const link = SendNoteCrypto.parseLink(location);
     const gate = $('reveal-gate');
     const content = $('reveal-content');
     const revealBtn = $('reveal-btn');
@@ -346,10 +345,10 @@
     // only has to decrypt again.
     let note;
 
-    if (!hasPassword && !noteKey) {
+    if (!link) {
       showError(
         errorEl,
-        keyFragment
+        location.hash
           ? 'This link is incomplete or damaged, so it cannot be opened. Ask the sender for the full link.'
           : 'This link is missing its decryption key and cannot be opened.'
       );
@@ -357,7 +356,7 @@
       return;
     }
 
-    if (hasPassword) {
+    if (link.needsPassword) {
       passwordField.hidden = false;
       passwordHint.hidden = false;
       passwordVisibilityBtn.addEventListener('click', () => {
@@ -367,8 +366,8 @@
     }
 
     revealBtn.addEventListener('click', async () => {
-      const password = hasPassword ? passwordInput.value : '';
-      if (hasPassword && !password) {
+      const password = passwordInput.value;
+      if (link.needsPassword && !password) {
         showError(errorEl, 'Enter the password for this note.');
         return;
       }
@@ -410,10 +409,11 @@
               note.ciphertext,
               note.iv,
               password,
+              link.key,
               note.password.salt,
               note.password.iterations
             )
-          : await SendNoteCrypto.decrypt(note.ciphertext, note.iv, noteKey));
+          : await SendNoteCrypto.decrypt(note.ciphertext, note.iv, link.key));
       } catch {
         if (note.password && !note.burnAfterRead) {
           showError(errorEl, 'Incorrect password.');

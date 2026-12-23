@@ -67,7 +67,7 @@
             <button type="button" id="password-toggle" class="toggle-btn" aria-pressed="false" aria-labelledby="password-toggle-label">Off</button>
           </div>
           <div id="password-field" class="password-field" hidden>
-            <input type="password" id="note-password" placeholder="Password" autocomplete="new-password" />
+            <input type="password" id="note-password" placeholder="At least 8 characters" aria-label="Password" autocomplete="new-password" />
             <button type="button" id="password-visibility-btn" class="ghost">Show</button>
           </div>
         </div>
@@ -105,8 +105,8 @@
     <!-- Reveal view -->
     <section id="reveal" class="card" hidden>
       <div id="reveal-gate">
-        <p class="muted" id="reveal-warning">
-          This note will be destroyed the moment you view it. Only open it when you're ready to read it.
+        <p class="muted">
+          If this is a read-once note, it will be destroyed the moment you view it. Only open it when you're ready to read it.
         </p>
         <div id="reveal-password-field" class="password-field" hidden>
           <input type="password" id="reveal-password" placeholder="Password" autocomplete="current-password" />

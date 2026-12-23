@@ -7,7 +7,7 @@ const fs = require('fs');
 const path = require('path');
 
 // Content-hashed so a deploy changes the URLs: caches in front of the app can
-// otherwise keep serving the previous style.css for this page.
+// otherwise keep serving the previous version of a file.
 const assetUrl = (file) => {
   const hash = crypto.createHash('sha256').update(fs.readFileSync(path.join(__dirname, 'public', file)));
   return `/${file}?v=${hash.digest('hex').slice(0, 10)}`;
@@ -283,4 +283,4 @@ ${openedChart}
 `;
 }
 
-module.exports = { renderAdminPage };
+module.exports = { renderAdminPage, assetUrl };

@@ -63,12 +63,13 @@
     </section>
 
     <section class="card prose">
-      <h2>Optional password instead</h2>
+      <h2>Optional password on top</h2>
       <p>
-        If you protect a note with a password, the key is derived from that password
-        (PBKDF2, 600,000 iterations) instead of being generated randomly — so it isn't carried
-        in the URL at all. The link becomes <code>/n/&lt;id&gt;?p=1</code>, and whoever opens it
-        needs the password you shared separately to decrypt the note.
+        If you protect a note with a password, the note's key is derived from that password
+        (PBKDF2, 600,000 iterations) together with the random key in the link, which then ends in
+        <code>#p.&lt;key&gt;</code>. Opening the note takes both, so share the password separately:
+        whoever gets hold of the link alone still has to guess it, and the server, which never
+        sees the link's key, can't even try.
       </p>
     </section>
 
@@ -89,9 +90,10 @@
       <h2>Notes don't stick around</h2>
       <p>Every note has an expiry you choose when you create it: read once (deleted the moment
         it's opened, or after 7 days if it never is), or 1 hour / 1 day / 7 days (deleted
-        automatically after that time, whether or not it was read). Notes are stored in Redis with a TTL matching the expiry,
-        so nothing lingers past its own expiration and nothing is ever written to disk in
-        plaintext.
+        automatically after that time, whether or not it was read). Notes are stored in Redis with a TTL matching the expiry.
+        Redis also keeps a copy on disk, so that notes survive a restart. It's rewritten every
+        hour, which clears out the ciphertext of notes that were read or have expired. Nothing is
+        ever written to disk in plaintext.
       </p>
       <p>The server also keeps daily totals, such as how many notes were created and opened
         each day, for 90 days, with no note ids, contents or IP addresses attached.

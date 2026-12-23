@@ -17,6 +17,9 @@ services:
       - images:/data/images
     depends_on:
       - redis
+    # Rotates, while Docker's default log driver can grow until the disk is full.
+    logging:
+      driver: local
 
   redis:
     image: redis:8-alpine
@@ -26,6 +29,8 @@ services:
     command: redis-server --appendonly yes --maxmemory ${REDIS_MAXMEMORY:-256mb} --maxmemory-policy noeviction
     volumes:
       - redis:/data
+    logging:
+      driver: local
 
 volumes:
   images:

@@ -20,17 +20,25 @@ const stripImageMetadata = (() => {
     return out;
   }
 
-  // Of all APPn segments, keeps only JFIF (APP0), the ICC color profile
-  // (APP2) and Adobe's color transform flag (APP14). EXIF and XMP (APP1),
-  // IPTC (APP13), maker data and the like go, and so do comments.
+  // Of the segments not needed for decoding, keeps only JFIF (APP0), the ICC
+  // color profile (APP2) and Adobe's color transform flag (APP14). EXIF and
+  // XMP (APP1), IPTC (APP13), maker data and the like go, and so do comments.
   function keepJpegSegment(marker, segment) {
-    if (marker === 0xfe) return false;
-    if (marker < 0xe0 || marker > 0xef) return true;
     return (
+      marker < 0xe0 ||
       (marker === 0xe0 && startsWith(segment, 4, 'JFIF\0')) ||
       (marker === 0xe2 && startsWith(segment, 4, 'ICC_PROFILE\0')) ||
-      marker === 0xee
+      (marker === 0xee && startsWith(segment, 4, 'Adobe'))
     );
+  }
+
+  // JFIF can carry a thumbnail after its 18 bytes of header, which may still
+  // show what was cropped out of the image itself.
+  function withoutThumbnail(jfif) {
+    const header = jfif.slice(0, 18);
+    header.set([0, header.length - 2], 2); // the segment's length
+    header.fill(0, 16); // the thumbnail's width and height
+    return header;
   }
 
   // The one EXIF field worth keeping: phone cameras often store a photo
@@ -92,7 +100,7 @@ const stripImageMetadata = (() => {
       if (marker === 0xe1 && startsWith(segment, 4, 'Exif\0\0') && orientation === 1) {
         orientation = exifOrientation(segment.subarray(10));
       }
-      if (keepJpegSegment(marker, segment)) out.push(segment);
+      if (keepJpegSegment(marker, segment)) out.push(marker === 0xe0 ? withoutThumbnail(segment) : segment);
       i = end;
       if (marker === 0xda) {
         // Compressed data follows a scan header, up to the next marker that
